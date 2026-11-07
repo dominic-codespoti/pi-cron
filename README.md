@@ -86,6 +86,14 @@ prompt-injection target. Two opt-in layers help:
   `<data-dir>/state/cron-guard.log`. Policy lives in
   `<data-dir>/config/cron-guard.json` — see `config/cron-guard.json.example`.
 
+- **Confine steps that pair untrusted text with an outbound tool** (e.g. `web_search`/
+  `web_read`): set `"confine": true` on the step's guard policy so it writes only to its
+  run scratch (+ its own `writeRoots`), reads only there + `readRoots`, and may call only
+  file and web tools (+ `allowTools`; MCP, codemode, `tool_search`, delegation are denied); set
+  `contextFiles: false` on the step so no AGENTS.md lands in its prompt. Leave
+  memory/profile extensions out of its `extensions:`. Then an injected page has no
+  private data to send anywhere.
+
 Guards reduce blast radius; they do not make injection impossible. Prefer steps
 that read untrusted text without `bash`, and let deterministic exec steps act on
 the model's JSON decisions.

@@ -17,6 +17,7 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
+    "build": "tsc -p . --noEmit false --outDir dist",
     "test": "vitest run"
   }
 }

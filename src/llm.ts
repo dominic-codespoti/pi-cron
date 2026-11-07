@@ -15,6 +15,8 @@ export interface LlmCtx {
   /** lean mode: only these extensions load (no discovered extensions/skills/templates) */
   extensions?: string[];
   approve?: boolean;
+  /** false => --no-context-files */
+  contextFiles?: boolean;
 }
 
 export interface BuiltCommand {
@@ -44,6 +46,7 @@ export function buildPrintCommand(step: LlmRun, ctx: LlmCtx): BuiltCommand {
     args.push("--no-extensions", "--no-skills", "--no-prompt-templates");
     for (const e of ctx.extensions) args.push("-e", e);
   }
+  if (ctx.contextFiles === false) args.push("--no-context-files");
   if (ctx.approve !== false) args.push("--approve");
   args.push("@" + ctx.promptFile);
   return { cmd: ctx.piBin, args, cwd: ctx.cwd };

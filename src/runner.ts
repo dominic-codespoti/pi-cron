@@ -265,6 +265,7 @@ export async function runJob(job: Job, ctx: RunCtx): Promise<RunSummary> {
           skills: (step.run.skills ?? []).map(expandPath),
           extensions: (step.run.extensions ?? job.extensions)?.map(expandPath),
           approve: step.run.approve,
+          contextFiles: step.run.contextFiles,
         });
         log(`step ${step.name}: ${built.cmd} ${built.args.join(" ")}`);
         // Serialize LLM steps across concurrent jobs (T5). Exec steps bypass.

@@ -7,6 +7,8 @@
  * the tool runs and with no model judgement involved:
  *   1. any read/list/search/write/edit/bash that touches a secret path;
  *   2. writes outside the step's write roots (run scratch + /tmp/pi-cron + policy roots);
+ *      a `confine`d step writes only to its scratch + step roots and reads only there
+ *      + `readRoots` (steps that handle untrusted content next to an outbound tool);
  *   3. writes to protected paths (pi config, pi-cron data/config, this checkout, shell rc);
  *   4. bash, per step: "deny" (default) | { allow: [binaries] } (one simple command,
  *      no shell metacharacters, every operand inside the write roots) | "open"
@@ -14,7 +16,8 @@
  * Policy: <data-dir>/config/cron-guard.json (data dir from PI_CRON_DIR, default
  * ~/.local/share/pi-cron):
  *   { "defaults": { "writeRoots": [], "secretPaths": [], "protectedPaths": [] },
- *     "steps": { "<job>/<step>": { "bash": ..., "writeRoots": [] }, "<job>": { ... } } }
+ *     "steps": { "<job>/<step>": { "bash": ..., "writeRoots": [], "confine": true, "readRoots": [] },
+ *                "<job>": { ... } } }
  * pi-cron sets PI_CRON_JOB / PI_CRON_STEP / PI_CRON_SCRATCH / PI_CRON_DIR for each
  * llm step. Missing policy ⇒ strictest behaviour. Every block is logged to
  * <data-dir>/state/cron-guard.log.
@@ -32,7 +35,21 @@ interface StepPolicy {
   bash?: BashPolicy;
   /** extra write roots (absolute or ~/...) on top of the defaults */
   writeRoots?: string[];
+  /**
+   * Confine the step to its run: writes only to the run scratch and this step's `writeRoots`
+   * (no `defaults.writeRoots`, no shared /tmp/pi-cron), and read/grep/find/ls only there plus
+   * `readRoots`. For steps that see untrusted content (web pages, mail) and must not reach
+   * private data they could leak through an outbound tool.
+   */
+  confine?: boolean;
+  /** with `confine`: extra read-only roots (files or directories) */
+  readRoots?: string[];
+  /** with `confine`: tools allowed besides the file/web defaults (CONFINED_TOOLS); all others are denied */
+  allowTools?: string[];
 }
+
+/** A confined step may call only these (plus `allowTools`); MCP, codemode, tool_search, Agent etc. are denied. */
+const CONFINED_TOOLS = ["read", "write", "edit", "grep", "find", "ls", "bash", "web_search", "web_read"];
 interface PolicyFile {
   defaults?: { writeRoots?: string[]; secretPaths?: string[]; protectedPaths?: string[]; denyPaths?: string[] };
   steps?: Record<string, StepPolicy>;
@@ -143,12 +160,13 @@ export default function (pi: ExtensionAPI) {
     ...abs(file.defaults?.protectedPaths),
   ];
   const isSecret = (p: string) => SECRET_NAME.test(p) || SECRET_PATHS.some((s) => within(p, s) || within(s, p));
-  const writeRoots = [
-    "/tmp/pi-cron",
-    ...(scratch ? [scratch] : []),
-    ...abs(file.defaults?.writeRoots),
-    ...abs(policy.writeRoots),
-  ].map(real);
+  const confined = policy.confine === true;
+  const writeRoots = (
+    confined
+      ? [...(scratch ? [scratch] : []), ...abs(policy.writeRoots)]
+      : ["/tmp/pi-cron", ...(scratch ? [scratch] : []), ...abs(file.defaults?.writeRoots), ...abs(policy.writeRoots)]
+  ).map(real);
+  const readRoots = [...writeRoots, ...abs(policy.readRoots).map(real)];
 
   const deny = (tool: string, reason: string) => {
     try {
@@ -170,6 +188,9 @@ export default function (pi: ExtensionAPI) {
     const input = event.input as Record<string, unknown>;
     const cwd = process.cwd();
     const tool = event.toolName;
+    if (confined && !CONFINED_TOOLS.includes(tool) && !(policy.allowTools ?? []).includes(tool)) {
+      return deny(tool, `tool not allowed in a confined step: ${tool}`);
+    }
 
     const deniedPath = (value: string) => {
       const candidate = real(expand(value, cwd));
@@ -195,6 +216,7 @@ export default function (pi: ExtensionAPI) {
       if (isSecret(p)) return deny(tool, `secret path ${p}`);
       // Searching a directory that contains secrets (e.g. ~ or ~/.config) is also refused.
       if (tool !== "read" && SECRET_PATHS.some((s) => within(s, p))) return deny(tool, `search scope contains secrets: ${p}`);
+      if (confined && !readRoots.some((r) => within(p, r))) return deny(tool, `read outside confined roots: ${p}`);
       return;
     }
 

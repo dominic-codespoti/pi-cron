@@ -32,6 +32,7 @@ beforeAll(() => {
       steps: {
         "triage/run": { bash: { allow: ["ls", "mv", "mkdir"] } },
         "fixer/run": { bash: "open", writeRoots: ["/tmp/fixer"] },
+        "blog/research": { bash: "deny", confine: true, readRoots: [path.join(dataDir, "state", "topics.json")] },
       },
     }),
   );
@@ -82,5 +83,66 @@ describe("cron-guard", () => {
     expect(await blocked("bash", { command: `mv ${path.join(notes, "inbox.md")} ${path.join(notes, "work")}/` })).toBe(true);
     expect(await blocked("grep", { pattern: "x", path: notes })).toBe(false);
     expect(await blocked("read", { path: path.join(notes, "workout.md") })).toBe(false);
+  });
+  it("confines untrusted-content steps to their scratch and read roots", async () => {
+    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "pi-cron-scratch-"));
+    process.env.PI_CRON_SCRATCH = scratch;
+    try {
+      const blocked = load("blog", "research");
+      expect(await blocked("read", { path: path.join(scratch, "selected.json") })).toBe(false);
+      expect(await blocked("write", { path: path.join(scratch, "brief.json") })).toBe(false);
+      expect(await blocked("edit", { path: path.join(scratch, "site", "post.mdx") })).toBe(false);
+      expect(await blocked("read", { path: path.join(dataDir, "state", "topics.json") })).toBe(false);
+      // read roots are read-only; defaults.writeRoots and /tmp/pi-cron do not apply
+      expect(await blocked("write", { path: path.join(dataDir, "state", "topics.json") })).toBe(true);
+      expect(await blocked("write", { path: path.join(notes, "x.md") })).toBe(true);
+      expect(await blocked("write", { path: "/tmp/pi-cron/x" })).toBe(true);
+      // private data outside the run is unreadable
+      expect(await blocked("read", { path: path.join(notes, "profile.md") })).toBe(true);
+      expect(await blocked("read", { path: path.join(dataDir, "state", "other.json") })).toBe(true);
+      expect(await blocked("grep", { pattern: "x", path: notes })).toBe(true);
+      expect(await blocked("ls", { path: HOME })).toBe(true);
+      expect(await blocked("find", {})).toBe(true); // cwd is outside the scratch
+      // tools outside the confined set are denied (MCP, codemode, tool_search, delegation)
+      for (const t of ["mcp__obsidian__obsidian_read_note", "codemode", "tool_search", "read_mcp_resource", "Agent", "search_memory"]) {
+        expect(await blocked(t, {})).toBe(true);
+      }
+      expect(await blocked("web_search", { query: "x" })).toBe(false);
+      // an unconfined step keeps reading broadly
+      expect(await load("brief", "write")("read", { path: path.join(notes, "profile.md") })).toBe(false);
+    } finally {
+      delete process.env.PI_CRON_SCRATCH;
+      fs.rmSync(scratch, { recursive: true, force: true });
+    }
+  });
+
+  it("confined reads through a scratch symlink need the target in readRoots", async () => {
+    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "pi-cron-scratch-"));
+    const shared = fs.mkdtempSync(path.join(os.tmpdir(), "pi-cron-shared-"));
+    fs.writeFileSync(path.join(shared, "facts.md"), "x");
+    fs.symlinkSync(shared, path.join(scratch, "site"));
+    process.env.PI_CRON_SCRATCH = scratch;
+    try {
+      // blog/research has no readRoots for `shared`: the link must not escape the scratch
+      expect(await load("blog", "research")("read", { path: path.join(scratch, "site", "facts.md") })).toBe(true);
+      const policyFile = path.join(dataDir, "config", "cron-guard.json");
+      const policy = JSON.parse(fs.readFileSync(policyFile, "utf8"));
+      policy.steps["blog/draft"] = { confine: true, readRoots: [shared] };
+      fs.writeFileSync(policyFile, JSON.stringify(policy));
+      const draft = load("blog", "draft");
+      expect(await draft("read", { path: path.join(scratch, "site", "facts.md") })).toBe(false);
+      expect(await draft("write", { path: path.join(scratch, "site", "facts.md") })).toBe(true);
+    } finally {
+      delete process.env.PI_CRON_SCRATCH;
+      fs.rmSync(scratch, { recursive: true, force: true });
+      fs.rmSync(shared, { recursive: true, force: true });
+    }
+  });
+
+  it("a confined step without a run scratch can write nothing", async () => {
+    delete process.env.PI_CRON_SCRATCH;
+    const blocked = load("blog", "research");
+    expect(await blocked("write", { path: "/tmp/pi-cron/x" })).toBe(true);
+    expect(await blocked("read", { path: path.join(notes, "profile.md") })).toBe(true);
   });
 });

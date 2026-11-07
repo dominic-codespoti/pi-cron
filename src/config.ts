@@ -83,10 +83,14 @@ function validateStep(raw: unknown, i: number, jobId: string, errors: string[]):
     checkKeys(run, ["type", "command"], `${where}.run`, errors);
     reqStr(run as Record<string, unknown>, "command", `${where}.run`, errors);
   } else if (run.type === "llm") {
-    checkKeys(run, ["type", "prompt", "model", "thinking", "tools", "skills", "extensions", "session", "approve"], `${where}.run`, errors);
+    checkKeys(run, ["type", "prompt", "model", "thinking", "tools", "skills", "extensions", "session", "approve", "contextFiles"], `${where}.run`, errors);
     reqStr(run as Record<string, unknown>, "prompt", `${where}.run`, errors);
     if (run.thinking !== undefined && !THINKING.has(run.thinking as string)) {
       errors.push(`${where}.run: thinking must be one of ${[...THINKING].join("|")}`);
+    }
+    for (const k of ["approve", "contextFiles"]) {
+      const v = (run as Record<string, unknown>)[k];
+      if (v !== undefined && typeof v !== "boolean") errors.push(`${where}.run: ${k} must be boolean`);
     }
     for (const k of ["tools", "skills", "extensions"]) {
       const v = (run as Record<string, unknown>)[k];

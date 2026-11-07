@@ -55,6 +55,13 @@ describe("buildPrintCommand", () => {
     );
     expect(b.args).toEqual(["--print", "--no-session", "--approve", "@/tmp/p.md"]);
   });
+  it("contextFiles: false drops AGENTS.md/CLAUDE.md", () => {
+    const b = buildPrintCommand(
+      { type: "llm", prompt: "p.md", contextFiles: false },
+      { piBin: "pi", promptFile: "/tmp/p.md", cwd: "/tmp", noSession: true, extensions: ["/e/guard.ts"], contextFiles: false },
+    );
+    expect(b.args).toEqual(["--print", "--no-session", "--no-extensions", "--no-skills", "--no-prompt-templates", "-e", "/e/guard.ts", "--no-context-files", "--approve", "@/tmp/p.md"]);
+  });
   it("lean mode disables discovery and loads only listed extensions; explicit skills still pass", () => {
     const b = buildPrintCommand(
       { type: "llm", prompt: "p.md" },

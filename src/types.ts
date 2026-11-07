@@ -28,6 +28,8 @@ export interface LlmRun {
   session?: SessionScope;
   /** pass --approve so project-local files are trusted. default true */
   approve?: boolean;
+  /** false => --no-context-files (no AGENTS.md/CLAUDE.md in the system prompt). default true */
+  contextFiles?: boolean;
 }
 
 export interface Step {
