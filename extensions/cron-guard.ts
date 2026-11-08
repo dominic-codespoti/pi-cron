@@ -126,6 +126,9 @@ const SCHEME = /^([a-z][a-z0-9+.-]*):\/\//i;
  */
 export function pathReadings(raw: string): { literal: string[]; parts: string[] } {
   const strip = (p: string) => p.replace(/:[^/:]*$/, "");
+  // omp drops a leading `:` before a path (`:~/x`, `:/etc/x`, `:../x`).
+  const decolon = (p: string) => (/^:(?=[/\\~]|\.\.?[/\\])/.test(p) ? p.slice(1) : p);
+  raw = decolon(raw);
   const literal = [...new Set([raw, strip(raw)].filter(Boolean))];
   const parts: string[] = [];
   let depth = 0;
@@ -139,7 +142,7 @@ export function pathReadings(raw: string): { literal: string[]; parts: string[] 
     } else cur += ch;
   }
   if (cur) parts.push(cur);
-  const split = parts.length > 1 ? [...new Set(parts.flatMap((p) => [p, strip(p)]))] : [];
+  const split = parts.length > 1 ? [...new Set(parts.map(decolon).flatMap((p) => [p, strip(p)]))] : [];
   return { literal, parts: split };
 }
 
@@ -269,10 +272,13 @@ export default function (pi: ExtensionAPI) {
     for (const key of ["path", "file_path", "paths"]) {
       const value = input[key];
       const candidates = typeof value === "string" ? [value] : Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : [];
-      for (const candidate of candidates) {
-        if (SCHEME.test(candidate)) continue;
+      for (let candidate of candidates) {
+        if (/^file:\/\//i.test(candidate)) candidate = candidate.replace(/^file:\/\//i, "");
+        else if (SCHEME.test(candidate)) continue;
+        // Every tool (MCP and extension tools included), not only the built-ins handled below.
         for (const r of pathReadings(candidate).literal.concat(pathReadings(candidate).parts)) {
           if (deniedPath(r, cwd)) return deny(tool, `denied path ${r}`);
+          if (isSecret(real(expand(r, cwd)))) return deny(tool, `secret path ${r}`);
         }
       }
     }
@@ -285,10 +291,26 @@ export default function (pi: ExtensionAPI) {
     }
 
     if (READ_TOOLS.has(tool)) {
-      return checkRead(tool, typeof input.path === "string" && input.path ? input.path : ".", cwd);
+      const raw = input.path;
+      const paths = typeof raw === "string" && raw ? [raw] : Array.isArray(raw) && raw.length ? raw : raw === undefined || raw === "" ? ["."] : null;
+      if (!paths || !paths.every((p): p is string => typeof p === "string")) return deny(tool, "bad path");
+      for (const p of paths) {
+        const blocked = checkRead(tool, p, cwd);
+        if (blocked) return blocked;
+      }
+      // Pi's find takes a glob `pattern` relative to `path`; `../` or an absolute pattern escapes it.
+      if ((tool === "find" || tool === "glob") && typeof input.pattern === "string" && input.pattern) {
+        if (SCHEME.test(input.pattern)) return deny(tool, `URI pattern: ${input.pattern}`);
+        const base = paths.length === 1 && !SCHEME.test(paths[0]) ? expand(paths[0], cwd) : cwd;
+        const reach = globBase(input.pattern.startsWith("~") ? expand(input.pattern, cwd) : input.pattern);
+        return checkRead(tool, path.resolve(base, reach), cwd);
+      }
+      return undefined;
     }
 
     if (tool === "write" || tool === "edit") {
+      // hashline/patch/apply_patch edits name their files inside `input`; cron runs use edit mode replace.
+      if (tool === "edit" && "input" in input) return deny(tool, "edit payloads with embedded paths are not allowed (use path/old_string/new_string)");
       if (typeof input.path !== "string") return deny(tool, "missing path");
       const scheme = SCHEME.exec(input.path)?.[1]?.toLowerCase();
       if (scheme === "xd" && tool === "write" && !nested) {
@@ -323,7 +345,9 @@ export default function (pi: ExtensionAPI) {
     }
 
     if (tool === "eval") {
-      // omp's eval runs Python/JS with file, process and network access: shell-equivalent.
+      // omp's eval runs Python/JS with file, process and network access: shell-equivalent, so it
+      // follows bash "open" (where `python3 -c` is already possible); the substring checks below are
+      // a tripwire, not a boundary.
       if (bashPolicy !== "open") return deny(tool, "eval is disabled unless bash is open for this step");
       const code = typeof input.code === "string" ? input.code : JSON.stringify(input);
       for (const sp of SECRET_PATHS) {

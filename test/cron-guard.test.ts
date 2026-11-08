@@ -234,4 +234,18 @@ describe("cron-guard under omp", () => {
       delete process.env.PI_CRON_TOOLS;
     }
   });
+  it("review fixes: unknown tools, file:// writes, patterns, edit payloads, leading colon", async () => {
+    const blocked = load("brief", "write");
+    expect(await blocked("mcp__obsidian__obsidian_read_note", { path: "~/.ssh/id_ed25519" })).toBe(true);
+    expect(await blocked("search_memory", { path: "~/.pi/agent/secrets.json" })).toBe(true);
+    expect(await blocked("write", { path: "file://" + path.join(notes, "work", "new.md"), content: "x" })).toBe(true);
+    expect(await blocked("find", { pattern: path.relative(notes, path.join(HOME, ".ssh")) + "/*", path: notes })).toBe(true);
+    expect(await blocked("glob", { pattern: "~/.ssh/*", path: notes })).toBe(true);
+    expect(await blocked("find", { pattern: "*.md", path: notes })).toBe(false);
+    expect(await blocked("glob", { path: [notes, "~/.ssh"] })).toBe(true);
+    expect(await blocked("glob", { path: 42 })).toBe(true);
+    expect(await blocked("edit", { path: path.join(notes, "x.md"), input: "@@ ~/.ssh/id_ed25519" })).toBe(true);
+    expect(await blocked("read", { path: ":~/.ssh/id_ed25519" })).toBe(true);
+    expect(await blocked("read", { path: `${notes}/a.md;:~/.ssh/id_ed25519` })).toBe(true);
+  });
 });
