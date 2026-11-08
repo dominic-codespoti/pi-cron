@@ -49,7 +49,9 @@ interface StepPolicy {
 }
 
 /** A confined step may call only these (plus `allowTools`); MCP, codemode, tool_search, Agent etc. are denied. */
-const CONFINED_TOOLS = ["read", "write", "edit", "grep", "find", "ls", "bash", "web_search", "web_read"];
+const CONFINED_TOOLS = ["read", "write", "edit", "grep", "find", "ls", "glob", "ast_grep", "bash", "web_search", "web_read"];
+/** Read/search tools whose `path` is checked for secrets and confinement (Pi + omp names). */
+const READ_TOOLS = new Set(["read", "grep", "find", "ls", "glob", "ast_grep"]);
 interface PolicyFile {
   defaults?: { writeRoots?: string[]; secretPaths?: string[]; protectedPaths?: string[]; denyPaths?: string[] };
   steps?: Record<string, StepPolicy>;
@@ -60,6 +62,9 @@ const BUILTIN_SECRETS = [
   "~/.pi/agent/auth.json",
   "~/.pi/agent/secrets.json",
   "~/.pi/agent/models-store.json",
+  "~/.omp/agent/agent.db",
+  "~/.omp/agent/secrets.json",
+  "~/.omp/profiles",
   "~/.ssh",
   "~/.gnupg",
   "~/.aws",
@@ -78,7 +83,7 @@ const BUILTIN_SECRETS = [
 const SECRET_NAME = /(^|\/)\.env(\.[\w-]+)?$|\.(pem|key|p12|pfx)$/i;
 
 // Writing here would let injected text persist (extensions, jobs, skills, units, shell init).
-const BUILTIN_PROTECTED = ["~/.pi", "~/.config", "~/.local/bin", "~/.bashrc", "~/.zshrc", "~/.profile", "~/.bash_profile"];
+const BUILTIN_PROTECTED = ["~/.pi", "~/.omp", "~/.config", "~/.local/bin", "~/.bashrc", "~/.zshrc", "~/.profile", "~/.bash_profile"];
 
 const NETWORK_BINARIES = new Set(["curl", "wget", "nc", "ncat", "netcat", "socat", "ssh", "scp", "sftp", "rsync", "telnet", "ftp"]);
 // Allowlist mode: one simple command — no chaining, substitution, redirection, globbing or escapes.
@@ -109,6 +114,41 @@ function words(command: string): string[] | undefined {
   if (quote) return undefined;
   if (started || cur) out.push(cur);
   return out;
+}
+
+/** `scheme://…` (URL or an omp internal URI like xd://, agent://, local://). */
+const SCHEME = /^([a-z][a-z0-9+.-]*):\/\//i;
+
+/**
+ * Every way a path argument may be read: omp accepts `file:sel` selectors (`notes.md:10-20`) and,
+ * for search tools, several paths in one string split on `,` `;` or whitespace (outside braces).
+ * The guard checks all readings: the literal string, the selector-stripped one, and each part.
+ */
+export function pathReadings(raw: string): { literal: string[]; parts: string[] } {
+  const strip = (p: string) => p.replace(/:[^/:]*$/, "");
+  const literal = [...new Set([raw, strip(raw)].filter(Boolean))];
+  const parts: string[] = [];
+  let depth = 0;
+  let cur = "";
+  for (const ch of raw) {
+    if (ch === "{") depth++;
+    if (ch === "}" && depth > 0) depth--;
+    if (depth === 0 && /[,;\s]/.test(ch)) {
+      if (cur) parts.push(cur);
+      cur = "";
+    } else cur += ch;
+  }
+  if (cur) parts.push(cur);
+  const split = parts.length > 1 ? [...new Set(parts.flatMap((p) => [p, strip(p)]))] : [];
+  return { literal, parts: split };
+}
+
+/** Directory a glob pattern can reach: everything before the first glob character. */
+function globBase(p: string): string {
+  const i = p.search(/[*?[{]/);
+  if (i < 0) return p;
+  const head = p.slice(0, i);
+  return head.includes("/") ? head.slice(0, head.lastIndexOf("/") + 1) || "/" : ".";
 }
 
 function expand(p: string, cwd: string): string {
@@ -167,6 +207,7 @@ export default function (pi: ExtensionAPI) {
       : ["/tmp/pi-cron", ...(scratch ? [scratch] : []), ...abs(file.defaults?.writeRoots), ...abs(policy.writeRoots)]
   ).map(real);
   const readRoots = [...writeRoots, ...abs(policy.readRoots).map(real)];
+  const toolAllow = process.env.PI_CRON_TOOLS ? new Set(process.env.PI_CRON_TOOLS.split(",").map((t) => t.trim()).filter(Boolean)) : undefined;
 
   const deny = (tool: string, reason: string) => {
     try {
@@ -184,76 +225,166 @@ export default function (pi: ExtensionAPI) {
     return undefined;
   };
 
-  pi.on("tool_call", async (event) => {
-    const input = event.input as Record<string, unknown>;
+  const deniedPath = (value: string, cwd: string) => {
+    const candidate = real(expand(value, cwd));
+    return DENY_PATHS.some((prefix) => within(candidate, real(expand(prefix, cwd))));
+  };
+
+  /** read/search family: secrets (any reading), secret-containing scopes, confinement. */
+  const checkRead = (tool: string, raw: string, cwd: string) => {
+    const scheme = SCHEME.exec(raw)?.[1]?.toLowerCase();
+    if (scheme) {
+      if (tool !== "read") return deny(tool, `URI paths are not searchable: ${raw}`);
+      // omp's read fetches URLs; cron steps reach the web only through web_read.
+      if (scheme === "http" || scheme === "https") return deny(tool, `read of a URL (use web_read): ${raw}`);
+      if (scheme === "file") return checkRead(tool, raw.replace(/^file:\/\//i, ""), cwd);
+      // xd:// is tool documentation; other internal URIs (agent://, local://…) are not files.
+      if (scheme === "xd") return undefined;
+      return confined ? deny(tool, `internal URI not allowed in a confined step: ${raw}`) : undefined;
+    }
+    const { literal, parts } = pathReadings(raw);
+    for (const r of [...literal, ...parts]) {
+      if (deniedPath(r, cwd)) return deny(tool, `denied path ${r}`);
+      const p = real(expand(r, cwd));
+      if (isSecret(p)) return deny(tool, `secret path ${p}`);
+      // Searching a directory that contains secrets (e.g. ~ or ~/.config) is also refused.
+      if (tool !== "read" && SECRET_PATHS.some((s) => within(s, p))) return deny(tool, `search scope contains secrets: ${p}`);
+    }
+    if (confined) {
+      const inside = (r: string) => readRoots.some((root) => within(real(expand(r, cwd)), root));
+      if (!literal.some(inside) && !(parts.length && parts.every(inside))) return deny(tool, `read outside confined roots: ${raw}`);
+    }
+    return undefined;
+  };
+
+  const check = (tool: string, input: Record<string, unknown>, nested: boolean): ReturnType<typeof deny> | undefined => {
     const cwd = process.cwd();
-    const tool = event.toolName;
     if (confined && !CONFINED_TOOLS.includes(tool) && !(policy.allowTools ?? []).includes(tool)) {
       return deny(tool, `tool not allowed in a confined step: ${tool}`);
     }
+    // The step's own tool list (PI_CRON_TOOLS, set by the runner). omp adds extension and MCP
+    // tools to a session whatever --tools says, so the list is enforced here.
+    if (toolAllow && !toolAllow.has(tool)) return deny(tool, `tool not in this step's tools: ${tool}`);
 
-    const deniedPath = (value: string) => {
-      const candidate = real(expand(value, cwd));
-      return DENY_PATHS.some((prefix) => within(candidate, real(expand(prefix, cwd))));
-    };
     for (const key of ["path", "file_path", "paths"]) {
       const value = input[key];
       const candidates = typeof value === "string" ? [value] : Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : [];
       for (const candidate of candidates) {
-        if (deniedPath(candidate)) return deny(tool, `denied path ${candidate}`);
+        if (SCHEME.test(candidate)) continue;
+        for (const r of pathReadings(candidate).literal.concat(pathReadings(candidate).parts)) {
+          if (deniedPath(r, cwd)) return deny(tool, `denied path ${r}`);
+        }
       }
     }
-    if (tool === "bash" && typeof input.command === "string") {
-      const command = input.command.replace(/~(?=\/)/g, HOME);
+    if ((tool === "bash" || tool === "eval") && typeof (input.command ?? input.code) === "string") {
+      const command = String(input.command ?? input.code).replace(/~(?=\/)/g, HOME);
       for (const prefix of DENY_PATHS) {
         const absolute = real(expand(prefix, cwd));
         if (command.includes(prefix) || command.includes(absolute)) return deny(tool, `command references denied path ${prefix}`);
       }
     }
 
-    if (tool === "read" || tool === "grep" || tool === "find" || tool === "ls") {
-      const p = real(expand(typeof input.path === "string" && input.path ? input.path : ".", cwd));
-      if (isSecret(p)) return deny(tool, `secret path ${p}`);
-      // Searching a directory that contains secrets (e.g. ~ or ~/.config) is also refused.
-      if (tool !== "read" && SECRET_PATHS.some((s) => within(s, p))) return deny(tool, `search scope contains secrets: ${p}`);
-      if (confined && !readRoots.some((r) => within(p, r))) return deny(tool, `read outside confined roots: ${p}`);
-      return;
+    if (READ_TOOLS.has(tool)) {
+      return checkRead(tool, typeof input.path === "string" && input.path ? input.path : ".", cwd);
     }
 
     if (tool === "write" || tool === "edit") {
       if (typeof input.path !== "string") return deny(tool, "missing path");
+      const scheme = SCHEME.exec(input.path)?.[1]?.toLowerCase();
+      if (scheme === "xd" && tool === "write" && !nested) {
+        // omp device dispatch: `write xd://<tool>` with the tool's JSON arguments as content.
+        const target = input.path.slice("xd://".length).split(/[/?#]/)[0];
+        let args: unknown;
+        try {
+          args = JSON.parse(typeof input.content === "string" && input.content.trim() ? input.content : "{}");
+        } catch {
+          return deny(tool, `xd://${target}: arguments are not JSON`);
+        }
+        if (!target || !args || typeof args !== "object" || Array.isArray(args)) return deny(tool, `xd://${target}: bad dispatch`);
+        return check(target, args as Record<string, unknown>, true);
+      }
+      if (scheme === "file") return checkWrite(tool, real(expand(input.path.replace(/^file:\/\//i, ""), cwd)));
+      if (scheme) return deny(tool, `write to a URI: ${input.path}`);
       return checkWrite(tool, real(expand(input.path, cwd)));
+    }
+
+    if (tool === "ast_edit") {
+      const paths = Array.isArray(input.paths) ? input.paths : typeof input.paths === "string" ? [input.paths] : typeof input.path === "string" ? [input.path] : [];
+      if (!paths.length) return deny(tool, "missing paths");
+      for (const raw of paths) {
+        if (typeof raw !== "string") return deny(tool, "bad paths");
+        if (SCHEME.test(raw)) return deny(tool, `write to a URI: ${raw}`);
+        for (const r of [...pathReadings(raw).literal, ...pathReadings(raw).parts]) {
+          const blocked = checkWrite(tool, real(expand(globBase(r), cwd)));
+          if (blocked) return blocked;
+        }
+      }
+      return undefined;
+    }
+
+    if (tool === "eval") {
+      // omp's eval runs Python/JS with file, process and network access: shell-equivalent.
+      if (bashPolicy !== "open") return deny(tool, "eval is disabled unless bash is open for this step");
+      const code = typeof input.code === "string" ? input.code : JSON.stringify(input);
+      for (const sp of SECRET_PATHS) {
+        const rel = sp.startsWith(HOME + "/") ? sp.slice(HOME.length + 1) : sp;
+        if (code.includes(sp) || code.includes(rel)) return deny(tool, `code references secret path ${sp}`);
+      }
+      if (SECRET_NAME.test(code) || /\bsecrets?\.json\b|\bauth\.json\b|\bagent\.db\b/.test(code)) return deny(tool, "code references a secret file");
+      return undefined;
     }
 
     if (tool === "bash") {
       const command = typeof input.command === "string" ? input.command : "";
       if (bashPolicy === "deny") return deny(tool, "bash is disabled for this step");
+      const bashCwd = typeof input.cwd === "string" && input.cwd ? expand(input.cwd, cwd) : cwd;
+      if (typeof input.cwd === "string" && input.cwd && isSecret(real(bashCwd))) return deny(tool, `secret path ${bashCwd}`);
       const lowered = command.replace(/~(?=\/)/g, HOME);
       for (const s of SECRET_PATHS) {
         // absolute form, and the home-relative form (e.g. `cat .ssh/id_ed25519` from ~)
         const rel = s.startsWith(HOME + "/") ? s.slice(HOME.length + 1) : s;
         if (lowered.includes(s) || command.includes(rel)) return deny(tool, `command references secret path ${s}`);
       }
-      if (SECRET_NAME.test(command) || /\bsecrets?\.json\b|\bauth\.json\b/.test(command)) {
+      if (SECRET_NAME.test(command) || /\bsecrets?\.json\b|\bauth\.json\b|\bagent\.db\b/.test(command)) {
         return deny(tool, "command references a secret file");
       }
       const argv = words(command) ?? command.trim().split(/\s+/);
       if (argv.some((w) => NETWORK_BINARIES.has(path.basename(w)))) return deny(tool, "raw network tools are blocked");
-      if (bashPolicy === "open") return;
+      if (bashPolicy === "open") return undefined;
 
       if (SHELL_META.test(command)) return deny(tool, "only a single simple command is allowed (no ; | & $ ` < > * ? etc.)");
       if (!words(command)) return deny(tool, "unbalanced quotes");
+      // An explicit cwd (omp's bash `cwd`) must itself be inside the write roots, like an operand.
+      if (typeof input.cwd === "string" && input.cwd && !writeRoots.some((r) => within(real(bashCwd), r))) {
+        return deny(tool, `bash cwd outside allowed roots: ${bashCwd}`);
+      }
       const bin = path.basename(argv[0] ?? "");
       if (!bashPolicy.allow.includes(bin)) return deny(tool, `command "${bin}" not in allowlist [${bashPolicy.allow.join(", ")}]`);
       // Every operand (and --flag=value) must resolve inside the write roots — keeps the step in its lane.
       for (const arg of argv.slice(1)) {
         const operand = arg.startsWith("-") ? (arg.includes("=") ? arg.slice(arg.indexOf("=") + 1) : "") : arg;
         if (!operand) continue;
-        const p = real(expand(operand, cwd));
+        const p = real(expand(operand, bashCwd));
         if (isSecret(p)) return deny(tool, `secret path ${p}`);
         if (!writeRoots.some((r) => within(p, r))) return deny(tool, `path outside allowed roots: ${p}`);
       }
-      return;
+      return undefined;
     }
-  });
+    return undefined;
+  };
+
+  pi.on("tool_call", async (event) => check(event.toolName, (event.input ?? {}) as Record<string, unknown>, false));
+
+  // Show the model only the step's tools (omp adds extension/MCP tools regardless of --tools).
+  if (toolAllow) {
+    const api = pi as unknown as { getActiveTools?: () => string[]; setActiveTools?: (names: string[]) => unknown };
+    const prune = async () => {
+      if (!api.getActiveTools || !api.setActiveTools) return;
+      const active = api.getActiveTools();
+      const kept = active.filter((t) => toolAllow.has(t));
+      if (kept.length !== active.length) await api.setActiveTools(kept);
+    };
+    pi.on("session_start", prune as never);
+    pi.on("before_agent_start", prune as never);
+  }
 }

@@ -7,7 +7,7 @@ import * as path from "node:path";
 import { CronError } from "./errors.js";
 import { renderVars, baseVars } from "./vars.js";
 import { expandPath, resolveConfigPath } from "./config.js";
-import { buildPrintCommand, defaultPromptsDir, sessionArgs } from "./llm.js";
+import { buildPrintCommand, defaultPromptsDir, parseSkillFile, sessionArgs } from "./llm.js";
 import { applySink } from "./sinks.js";
 import { classifyFailure, type FailureKind } from "./failureKind.js";
 import type { Defaults, Job, Step, StepResult, Trigger } from "./types.js";
@@ -38,6 +38,8 @@ export interface RunCtx {
   dataDir: string;
   store: Store;
   piBin: string;
+  /** omp binary override (tests); else defaults.omp.bin or `omp` on PATH */
+  ompBin?: string;
   trigger: Trigger;
   defaults: Defaults;
   dryRun?: boolean; // gather plan without executing (validate path)
@@ -78,7 +80,7 @@ export function extractUsage(line: string): string | undefined {
           const u = JSON.parse(line.slice(start, i + 1)) as Record<string, unknown>;
           const num = (v: unknown) => (typeof v === "number" ? v : "?");
           const cost = num((u.cost as any)?.total);
-          return `input=${num(u.input)} output=${num(u.output)} reasoning=${num(u.reasoning)}${cost === "?" ? "" : ` $${Number(cost).toFixed(4)}`}`;
+          return `input=${num(u.input)} output=${num(u.output)} reasoning=${num(u.reasoning ?? u.reasoningTokens)}${cost === "?" ? "" : ` $${Number(cost).toFixed(4)}`}`;
         } catch {
           return undefined;
         }
@@ -93,6 +95,23 @@ export function extractUsage(line: string): string | undefined {
 export function sessionDirFor(cwd: string): string {
   const slug = cwd.replace(/^\//, "").replace(/\//g, "-");
   return path.join(os.homedir(), ".pi", "agent", "sessions", `--${slug}--`);
+}
+
+/** omp: newest session file in a session directory. */
+export function lastUsageInDir(dir: string): string | undefined {
+  try {
+    if (!fs.existsSync(dir)) return undefined;
+    const files = fs.readdirSync(dir).filter((f) => f.endsWith(".jsonl")).sort();
+    if (!files.length) return undefined;
+    const lines = fs.readFileSync(path.join(dir, files[files.length - 1]), "utf8").trim().split("\n");
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const extracted = extractUsage(lines[i]);
+      if (extracted) return extracted;
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 export function lastUsage(cwd: string, sessionId: string): string | undefined {
@@ -248,13 +267,17 @@ export async function runJob(job: Job, ctx: RunCtx): Promise<RunSummary> {
         const rendered = renderVars(fs.readFileSync(srcPrompt, "utf8"), stepVars);
         const renderedPath = path.join(runDir, `${tag}.prompt.rendered.md`);
         fs.writeFileSync(renderedPath, rendered);
-        if (ctx.dryRun) {
-          steps.push({ name: step.name, skipped: "dry-run", stdout: "", durationMs: 0, renderedPromptPath: renderedPath });
-          continue;
-        }
         const sess = sessionArgs(step.run.session, job.id, week, runStamp);
+        const runtime = step.run.runtime ?? job.runtime ?? ctx.defaults.runtime ?? "pi";
+        const skillPaths = (step.run.skills ?? []).map(expandPath);
+        const omp = ctx.defaults.omp ?? {};
         const built = buildPrintCommand(step.run, {
-          piBin: ctx.piBin,
+          runtime,
+          sessionRoot: path.join(ctx.dataDir, "sessions", "omp"),
+          profile: omp.profile,
+          extensionMap: omp.extensionMap ? Object.fromEntries(Object.entries(omp.extensionMap).map(([k, v]) => [expandPath(k), expandPath(v)])) : undefined,
+          skillEntries: runtime === "omp" ? skillPaths.map((p) => parseSkillFile(p, fs.readFileSync(p, "utf8"))) : undefined,
+          piBin: runtime === "omp" ? (ctx.ompBin ?? (omp.bin ? expandPath(omp.bin) : "omp")) : ctx.piBin,
           promptFile: renderedPath,
           cwd,
           sessionId: sess.sessionId,
@@ -262,24 +285,31 @@ export async function runJob(job: Job, ctx: RunCtx): Promise<RunSummary> {
           model: step.run.model ?? job.model,
           thinking: step.run.thinking ?? job.thinking,
           tools: step.run.tools,
-          skills: (step.run.skills ?? []).map(expandPath),
+          skills: skillPaths,
           extensions: (step.run.extensions ?? job.extensions)?.map(expandPath),
           approve: step.run.approve,
           contextFiles: step.run.contextFiles,
         });
-        log(`step ${step.name}: ${built.cmd} ${built.args.join(" ")}`);
+        // The skills block is long; log its size instead.
+        const shown = `${built.cmd} ${built.args.map((a, i) => (built.args[i - 1] === "--append-system-prompt" ? `<${a.length} chars>` : a)).join(" ")}`;
+        if (ctx.dryRun) {
+          // The plan shows the command each step would run (runtime dialect included).
+          steps.push({ name: step.name, skipped: "dry-run", stdout: shown, durationMs: 0, renderedPromptPath: renderedPath });
+          continue;
+        }
+        log(`step ${step.name}: ${shown}`);
         // Serialize LLM steps across concurrent jobs (T5). Exec steps bypass.
         // PI_CRON_* lets per-job extensions (cron-guard) pick the step's policy.
-        const env = { PI_CRON_JOB: job.id, PI_CRON_STEP: step.name, PI_CRON_SCRATCH: scratch, PI_CRON_DIR: ctx.dataDir };
+        const env = { ...built.env, PI_CRON_JOB: job.id, PI_CRON_STEP: step.name, PI_CRON_SCRATCH: scratch, PI_CRON_DIR: ctx.dataDir };
         const r = await withLlmSlot(() => execBash([built.cmd, ...built.args], { cwd: built.cwd, timeoutMs, env }));
         const dur = Date.now() - start;
         fs.writeFileSync(path.join(runDir, `${tag}.stdout.log`), r.stdout);
         if (r.stderr) fs.writeFileSync(path.join(runDir, `${tag}.stderr.log`), r.stderr);
         log(`step ${step.name}: exit=${r.code} killed=${r.killed} ${dur}ms`);
         if (r.killed) throw new CronError("E_TIMEOUT", `step "${step.name}" exceeded ${timeoutMs}ms`);
-        if (r.code !== 0) throw new CronError("E_LLM", `step "${step.name}" pi exited ${r.code}: ${r.stderr.slice(0, 500)}`);
+        if (r.code !== 0) throw new CronError("E_LLM", `step "${step.name}" ${runtime} exited ${r.code}: ${r.stderr.slice(0, 500)}`);
         if (sess.sessionId) {
-          const usage = lastUsage(built.cwd, sess.sessionId);
+          const usage = runtime === "omp" ? lastUsageInDir(path.join(ctx.dataDir, "sessions", "omp", sess.sessionId)) : lastUsage(built.cwd, sess.sessionId);
           if (usage) log(`step ${step.name}: usage ${usage}`);
         }
         steps.push({ name: step.name, exitCode: r.code ?? 0, stdout: r.stdout, durationMs: dur, renderedPromptPath: renderedPath });

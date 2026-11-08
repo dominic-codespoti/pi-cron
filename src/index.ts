@@ -151,6 +151,8 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("session_start", async (_event, ctx) => {
     ensureDirs(dir);
+    // omp loads extensions into every subagent session too; only top-level sessions contend for the lock.
+    if ((ctx as { agent?: { kind?: string } }).agent?.kind === "sub") return;
     scheduler.start();
     if (ctx.hasUI) {
       try {
@@ -167,7 +169,8 @@ export default function (pi: ExtensionAPI) {
     }
   });
 
-  pi.on("session_shutdown", async () => {
+  pi.on("session_shutdown", async (_event, ctx) => {
+    if ((ctx as { agent?: { kind?: string } } | undefined)?.agent?.kind === "sub") return;
     stopTasksTimer();
     tasksVisible = false;
     scheduler.stop();

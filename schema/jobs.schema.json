@@ -46,6 +46,32 @@
         },
         "onFailure": {
           "type": "string"
+        },
+        "runtime": {
+          "type": "string",
+          "enum": [
+            "pi",
+            "omp"
+          ],
+          "description": "agent CLI for llm steps (default pi)"
+        },
+        "omp": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "bin": {
+              "type": "string"
+            },
+            "profile": {
+              "type": "string"
+            },
+            "extensionMap": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            }
+          }
         }
       }
     },
@@ -207,6 +233,17 @@
                           "items": {
                             "type": "string"
                           }
+                        },
+                        "runtime": {
+                          "type": "string",
+                          "enum": [
+                            "pi",
+                            "omp"
+                          ],
+                          "description": "agent CLI for llm steps (default pi)"
+                        },
+                        "contextFiles": {
+                          "type": "boolean"
                         }
                       },
                       "required": [
@@ -260,6 +297,14 @@
             "type": "integer",
             "minimum": 0,
             "description": "Late-fire grace for one-shots in ms."
+          },
+          "runtime": {
+            "type": "string",
+            "enum": [
+              "pi",
+              "omp"
+            ],
+            "description": "agent CLI for llm steps (default pi)"
           }
         }
       }

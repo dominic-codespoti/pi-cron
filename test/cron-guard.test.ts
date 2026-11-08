@@ -2,7 +2,7 @@ import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import guard from "../extensions/cron-guard.js";
+import guard, { pathReadings } from "../extensions/cron-guard.js";
 
 const HOME = os.homedir();
 let dataDir: string;
@@ -15,7 +15,7 @@ function load(job: string, step: string): (toolName: string, input: Record<strin
   process.env.PI_CRON_JOB = job;
   process.env.PI_CRON_STEP = step;
   let handler: Handler | undefined;
-  guard({ on: (_e: string, h: Handler) => (handler = h) } as never);
+  guard({ on: (e: string, h: Handler) => { if (e === "tool_call") handler = h; } } as never);
   return async (toolName, input) => Boolean((await handler!({ toolName, input }))?.block);
 }
 
@@ -40,7 +40,7 @@ beforeAll(() => {
 
 afterAll(() => {
   fs.rmSync(dataDir, { recursive: true, force: true });
-  for (const k of ["PI_CRON_DIR", "PI_CRON_JOB", "PI_CRON_STEP"]) delete process.env[k];
+  for (const k of ["PI_CRON_DIR", "PI_CRON_JOB", "PI_CRON_STEP", "PI_CRON_TOOLS"]) delete process.env[k];
 });
 
 describe("cron-guard", () => {
@@ -144,5 +144,94 @@ describe("cron-guard", () => {
     const blocked = load("blog", "research");
     expect(await blocked("write", { path: "/tmp/pi-cron/x" })).toBe(true);
     expect(await blocked("read", { path: path.join(notes, "profile.md") })).toBe(true);
+  });
+});
+
+describe("cron-guard under omp", () => {
+  it("pathReadings: selectors and multi-path strings", () => {
+    expect(pathReadings("notes.md:10-20").literal).toEqual(["notes.md:10-20", "notes.md"]);
+    expect(pathReadings("a.md;~/.ssh/id").parts).toContain("~/.ssh/id");
+    expect(pathReadings("src/{a,b}.ts").parts).toEqual([]);
+  });
+
+  it("checks every reading of a read/search path", async () => {
+    const blocked = load("brief", "write");
+    expect(await blocked("read", { path: `${notes}/a.md;~/.pi/agent/secrets.json` })).toBe(true);
+    expect(await blocked("read", { path: "~/.ssh/id_ed25519:1-5" })).toBe(true);
+    expect(await blocked("grep", { pattern: "x", path: `${notes} ${HOME}` })).toBe(true);
+    expect(await blocked("glob", { pattern: "*", path: "~/.ssh" })).toBe(true);
+    expect(await blocked("ast_grep", { pat: "x", path: HOME })).toBe(true);
+    expect(await blocked("read", { path: `${notes}/a.md:10-20` })).toBe(false);
+    expect(await blocked("read", { path: "~/.omp/agent/agent.db" })).toBe(true);
+    expect(await blocked("read", { path: path.join(notes, "work", "x.md:3") })).toBe(true);
+  });
+
+  it("URLs and internal URIs", async () => {
+    const blocked = load("brief", "write");
+    expect(await blocked("read", { path: "https://example.com/?q=leak" })).toBe(true);
+    expect(await blocked("read", { path: "file://" + HOME + "/.ssh/id_ed25519" })).toBe(true);
+    expect(await blocked("read", { path: "xd://web_search" })).toBe(false);
+    expect(await blocked("write", { path: "local://x.md", content: "x" })).toBe(true);
+    expect(await blocked("grep", { pattern: "x", path: "agent://foo" })).toBe(true);
+  });
+
+  it("re-checks xd:// dispatch against the target tool", async () => {
+    const blocked = load("brief", "write");
+    expect(await blocked("write", { path: "xd://bash", content: JSON.stringify({ command: "ls" }) })).toBe(true);
+    expect(await blocked("write", { path: "xd://read", content: JSON.stringify({ path: "~/.ssh/id_ed25519" }) })).toBe(true);
+    expect(await blocked("write", { path: "xd://write", content: JSON.stringify({ path: path.join(notes, "x.md"), content: "y" }) })).toBe(false);
+    expect(await blocked("write", { path: "xd://write", content: JSON.stringify({ path: "xd://bash", content: "{}" }) })).toBe(true);
+    expect(await blocked("write", { path: "xd://bash", content: "not json" })).toBe(true);
+  });
+
+  it("ast_edit is a write; edit without a path is refused", async () => {
+    const blocked = load("brief", "write");
+    expect(await blocked("ast_edit", { ops: [], paths: [path.join(notes, "**/*.md")] })).toBe(false);
+    expect(await blocked("ast_edit", { ops: [], paths: ["~/.pi/agent/extensions/*.ts"] })).toBe(true);
+    expect(await blocked("ast_edit", { ops: [] })).toBe(true);
+    expect(await blocked("edit", { input: `@@ ${notes}/x.md\n...` })).toBe(true);
+    expect(await blocked("write", { path: path.join(HOME, ".omp/agent/extensions/evil.ts"), content: "x" })).toBe(true);
+  });
+
+  it("eval follows the bash policy; bash cwd is an operand", async () => {
+    expect(await load("brief", "write")("eval", { code: "print(1)" })).toBe(true);
+    expect(await load("triage", "run")("eval", { code: "print(1)" })).toBe(true);
+    const open = load("fixer", "run");
+    expect(await open("eval", { code: "print(1)" })).toBe(false);
+    expect(await open("eval", { code: "open('/home/x/.ssh/id_ed25519')".replace("/home/x", HOME) })).toBe(true);
+    const triage = load("triage", "run");
+    expect(await triage("bash", { command: "ls", cwd: "/etc" })).toBe(true);
+    expect(await triage("bash", { command: "ls", cwd: notes })).toBe(false);
+    expect(await triage("bash", { command: "mv a.md b.md", cwd: notes })).toBe(false);
+  });
+
+  it("enforces the step's tool list from PI_CRON_TOOLS", async () => {
+    process.env.PI_CRON_TOOLS = "read,write,search_memory";
+    try {
+      const blocked = load("brief", "write");
+      expect(await blocked("read", { path: path.join(notes, "a.md") })).toBe(false);
+      expect(await blocked("record_memory", { fact: "x" })).toBe(true);
+      expect(await blocked("mcp__home_assistant_intent_hassturnon", {})).toBe(true);
+      expect(await blocked("write", { path: "xd://record_memory", content: "{}" })).toBe(true);
+      expect(await blocked("write", { path: "xd://search_memory", content: JSON.stringify({ query: "x" }) })).toBe(false);
+    } finally {
+      delete process.env.PI_CRON_TOOLS;
+    }
+  });
+
+  it("prunes the active tool set to the step's tools", async () => {
+    process.env.PI_CRON_DIR = dataDir;
+    process.env.PI_CRON_JOB = "brief";
+    process.env.PI_CRON_STEP = "write";
+    process.env.PI_CRON_TOOLS = "read,write";
+    try {
+      const hooks = new Map<string, () => Promise<void>>();
+      let active = ["read", "write", "record_memory", "mcp__obsidian_read_note"];
+      guard({ on: (e: string, h: () => Promise<void>) => hooks.set(e, h), getActiveTools: () => active, setActiveTools: (n: string[]) => (active = n) } as never);
+      await hooks.get("session_start")!();
+      expect(active).toEqual(["read", "write"]);
+    } finally {
+      delete process.env.PI_CRON_TOOLS;
+    }
   });
 });

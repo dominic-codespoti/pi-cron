@@ -19,6 +19,7 @@ export function expandPath(p: string): string {
 }
 
 const THINKING = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+const RUNTIMES = new Set(["pi", "omp"]);
 
 function isObj(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
@@ -83,7 +84,8 @@ function validateStep(raw: unknown, i: number, jobId: string, errors: string[]):
     checkKeys(run, ["type", "command"], `${where}.run`, errors);
     reqStr(run as Record<string, unknown>, "command", `${where}.run`, errors);
   } else if (run.type === "llm") {
-    checkKeys(run, ["type", "prompt", "model", "thinking", "tools", "skills", "extensions", "session", "approve", "contextFiles"], `${where}.run`, errors);
+    checkKeys(run, ["type", "prompt", "model", "thinking", "tools", "skills", "extensions", "session", "approve", "contextFiles", "runtime"], `${where}.run`, errors);
+    if (run.runtime !== undefined && !RUNTIMES.has(run.runtime as string)) errors.push(`${where}.run: runtime must be pi|omp`);
     reqStr(run as Record<string, unknown>, "prompt", `${where}.run`, errors);
     if (run.thinking !== undefined && !THINKING.has(run.thinking as string)) {
       errors.push(`${where}.run: thinking must be one of ${[...THINKING].join("|")}`);
@@ -113,7 +115,7 @@ function validateJob(raw: unknown, i: number, errors: string[]): Job | undefined
   }
   checkKeys(
     raw,
-    ["id", "name", "description", "schedule", "once", "runAt", "graceMs", "timezone", "cwd", "promptsDir", "overlap", "timeoutMs", "model", "thinking", "extensions", "enabled", "steps", "report"],
+    ["id", "name", "description", "schedule", "once", "runAt", "graceMs", "timezone", "cwd", "promptsDir", "overlap", "timeoutMs", "model", "thinking", "extensions", "runtime", "enabled", "steps", "report"],
     where,
     errors,
   );
@@ -158,6 +160,7 @@ function validateJob(raw: unknown, i: number, errors: string[]): Job | undefined
   if (raw.enabled !== undefined && typeof raw.enabled !== "boolean") {
     errors.push(`job "${id || i}": enabled must be boolean`);
   }
+  if (raw.runtime !== undefined && !RUNTIMES.has(raw.runtime as string)) errors.push(`job "${id || i}": runtime must be pi|omp`);
   if (raw.extensions !== undefined && (!Array.isArray(raw.extensions) || !raw.extensions.every((x) => typeof x === "string"))) {
     errors.push(`job "${id || i}": extensions must be a string list`);
   }
@@ -268,6 +271,17 @@ export function loadConfig(file: string): LoadedConfig {
   const defaults = (isObj(doc.defaults) ? (doc.defaults as Defaults) : {}) ?? {};
   if (defaults.extensions !== undefined && (!Array.isArray(defaults.extensions) || !defaults.extensions.every((x) => typeof x === "string"))) {
     errors.push("defaults: extensions must be a string list");
+  }
+  if (defaults.runtime !== undefined && !RUNTIMES.has(defaults.runtime)) errors.push("defaults: runtime must be pi|omp");
+  if (defaults.omp !== undefined) {
+    const o = defaults.omp as unknown;
+    if (!isObj(o)) errors.push("defaults: omp must be a mapping");
+    else {
+      checkKeys(o, ["bin", "profile", "extensionMap"], "defaults.omp", errors);
+      for (const k of ["bin", "profile"]) if (o[k] !== undefined && typeof o[k] !== "string") errors.push(`defaults.omp: ${k} must be a string`);
+      const m = o.extensionMap;
+      if (m !== undefined && (!isObj(m) || !Object.values(m).every((v) => typeof v === "string"))) errors.push("defaults.omp: extensionMap must map paths to paths");
+    }
   }
   if (!Array.isArray(doc.jobs)) {
     errors.push("config: jobs must be a list");

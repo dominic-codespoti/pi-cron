@@ -11,6 +11,9 @@ export interface ExecRun {
   command: string;
 }
 
+/** Agent CLI an llm step runs under. */
+export type Runtime = "pi" | "omp";
+
 export interface LlmRun {
   type: "llm";
   /** prompt file, relative to job promptsDir (or absolute) */
@@ -30,6 +33,8 @@ export interface LlmRun {
   approve?: boolean;
   /** false => --no-context-files (no AGENTS.md/CLAUDE.md in the system prompt). default true */
   contextFiles?: boolean;
+  /** agent CLI for this step (overrides job/defaults); default "pi" */
+  runtime?: Runtime;
 }
 
 export interface Step {
@@ -81,6 +86,8 @@ export interface Job {
   thinking?: ThinkingLevel;
   /** lean extension set for this job's llm steps (see LlmRun.extensions) */
   extensions?: string[];
+  /** agent CLI for this job's llm steps (overrides defaults) */
+  runtime?: Runtime;
   enabled: boolean;
   steps: Step[];
   report?: ReportSink;
@@ -97,6 +104,18 @@ export interface Defaults {
   /** job id the daemon runs after any failed run (e.g. a sentinel); unset = ticket only */
   onFailure?: string;
   piBin?: string;
+  /** agent CLI for llm steps; default "pi" */
+  runtime?: Runtime;
+  omp?: OmpDefaults;
+}
+
+export interface OmpDefaults {
+  /** omp binary (default: `omp` on PATH) */
+  bin?: string;
+  /** --profile for unattended runs (isolated settings/auth/MCP); unset = the default profile */
+  profile?: string;
+  /** extension path → replacement under omp (Pi-only extensions and their omp builds) */
+  extensionMap?: Record<string, string>;
 }
 
 export interface FileConfig {
