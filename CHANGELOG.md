@@ -1,6 +1,9 @@
 # Changelog
 
 ## Unreleased
+- `extensions/cron-guard.ts`: under omp a confined step may `read` public http(s) URLs (and bare `www.`
+  hosts), the native replacement for pi-search-hub's `web_read`; other steps still cannot fetch, and
+  loopback/LAN/tailnet/credentialed URLs are refused. `web_read` is no longer in the confined tool set.
 - One-shot jobs: `once: true` + `runAt` (ISO datetime) fire a single time and
   auto-disable (at-most-once; re-enable won't refire). `schedule` is forbidden
   on once-jobs. `graceMs` (default 24h, `0` = unlimited) bounds late catch-up

@@ -49,7 +49,7 @@ interface StepPolicy {
 }
 
 /** A confined step may call only these (plus `allowTools`); MCP, codemode, tool_search, Agent etc. are denied. */
-const CONFINED_TOOLS = ["read", "write", "edit", "grep", "find", "ls", "glob", "ast_grep", "bash", "web_search", "web_read"];
+const CONFINED_TOOLS = ["read", "write", "edit", "grep", "find", "ls", "glob", "ast_grep", "bash", "web_search"];
 /** Read/search tools whose `path` is checked for secrets and confinement (Pi + omp names). */
 const READ_TOOLS = new Set(["read", "grep", "find", "ls", "glob", "ast_grep"]);
 interface PolicyFile {
@@ -118,6 +118,53 @@ function words(command: string): string[] | undefined {
 
 /** `scheme://…` (URL or an omp internal URI like xd://, agent://, local://). */
 const SCHEME = /^([a-z][a-z0-9+.-]*):\/\//i;
+
+/**
+ * Why a URL read must be refused, or undefined when it may go ahead. omp's `read` fetches http(s) URLs
+ * (and bare `www.` hosts), so this is the only fetch path a confined step has. Literal hosts only: DNS
+ * answers and redirects are not inspected, so a public name that resolves or redirects into the LAN gets through.
+ */
+export function blockedUrl(raw: string): string | undefined {
+  let u: URL;
+  try {
+    u = new URL(/^www\./i.test(raw) ? `https://${raw}` : raw);
+  } catch {
+    return "unparseable URL";
+  }
+  if (u.protocol !== "http:" && u.protocol !== "https:") return "not an http(s) URL";
+  if (u.username || u.password) return "URL carries credentials";
+  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+  if (!host) return "empty host";
+  const priv = "private or local host";
+  if (host.includes(":")) {
+    // WHATWG serialises ::ffff:127.0.0.1 as ::ffff:7f00:1; unwrap it and test the IPv4 inside.
+    const mapped = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(host);
+    if (mapped) {
+      const hi = parseInt(mapped[1], 16);
+      const lo = parseInt(mapped[2], 16);
+      return privateV4([hi >> 8, hi & 255, lo >> 8, lo & 255]) ? priv : undefined;
+    }
+    return host === "::" || host === "::1" || /^f[cd]/.test(host) || /^fe[89ab]/.test(host) || host.startsWith("64:ff9b:") || host.startsWith("2002:") ? priv : undefined;
+  }
+  const v4 = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(host);
+  if (v4) return privateV4(v4.slice(1).map(Number)) ? priv : undefined;
+  // Single-label names (`pi`, `homeassistant`) and LAN suffixes resolve inside the network.
+  if (!host.includes(".") || /\.(localhost|local|internal|lan|home\.arpa|ts\.net)$/.test(host)) return priv;
+  return undefined;
+}
+
+/** Loopback, RFC1918, link-local, CGNAT (tailnet), benchmarking, "this network" and multicast/reserved ranges. */
+function privateV4([a, b, c]: number[]): boolean {
+  return (
+    a === 0 || a === 10 || a === 127 || a >= 224 ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    (a === 192 && b === 0 && c === 0) ||
+    (a === 198 && (b === 18 || b === 19))
+  );
+}
 
 /**
  * Every way a path argument may be read: omp accepts `file:sel` selectors (`notes.md:10-20`) and,
@@ -235,11 +282,15 @@ export default function (pi: ExtensionAPI) {
 
   /** read/search family: secrets (any reading), secret-containing scopes, confinement. */
   const checkRead = (tool: string, raw: string, cwd: string) => {
-    const scheme = SCHEME.exec(raw)?.[1]?.toLowerCase();
+    // omp's read fetches http(s) URLs and bare `www.` hosts: a confined step's only way to read a page.
+    const scheme = SCHEME.exec(raw)?.[1]?.toLowerCase() ?? (tool === "read" && /^www\./i.test(raw) ? "http" : undefined);
     if (scheme) {
       if (tool !== "read") return deny(tool, `URI paths are not searchable: ${raw}`);
-      // omp's read fetches URLs; cron steps reach the web only through web_read.
-      if (scheme === "http" || scheme === "https") return deny(tool, `read of a URL (use web_read): ${raw}`);
+      if (scheme === "http" || scheme === "https") {
+        if (!confined) return deny(tool, `URL reads are allowed only in confined steps: ${raw}`);
+        const why = blockedUrl(raw);
+        return why ? deny(tool, `${why}: ${raw}`) : undefined;
+      }
       if (scheme === "file") return checkRead(tool, raw.replace(/^file:\/\//i, ""), cwd);
       // xd:// is tool documentation; other internal URIs (agent://, local://…) are not files.
       if (scheme === "xd") return undefined;

@@ -86,13 +86,17 @@ prompt-injection target. Two opt-in layers help:
   `<data-dir>/state/cron-guard.log`. Policy lives in
   `<data-dir>/config/cron-guard.json` — see `config/cron-guard.json.example`.
 
-- **Confine steps that pair untrusted text with an outbound tool** (e.g. `web_search`/
-  `web_read`): set `"confine": true` on the step's guard policy so it writes only to its
+- **Confine steps that pair untrusted text with an outbound tool** (e.g. `web_search` and
+  `read` of a page URL): set `"confine": true` on the step's guard policy so it writes only to its
   run scratch (+ its own `writeRoots`), reads only there + `readRoots`, and may call only
   file and web tools (+ `allowTools`; MCP, codemode, `tool_search`, delegation are denied); set
   `contextFiles: false` on the step so no AGENTS.md lands in its prompt. Leave
   memory/profile extensions out of its `extensions:`. Then an injected page has no
   private data to send anywhere.
+- **URL reads (omp's `read` fetches pages)** — allowed only in confined steps, and never for
+  loopback, LAN, link-local, tailnet (CGNAT), `.local`/`.lan`/`.ts.net` or single-label hosts, or
+  URLs with credentials. The check is on the literal host: a public name that resolves or redirects
+  into the LAN is not caught.
 
 Guards reduce blast radius; they do not make injection impossible. Prefer steps
 that read untrusted text without `bash`, and let deterministic exec steps act on

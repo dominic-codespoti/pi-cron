@@ -175,6 +175,28 @@ describe("cron-guard under omp", () => {
     expect(await blocked("grep", { pattern: "x", path: "agent://foo" })).toBe(true);
   });
 
+  it("confined steps may read public URLs; private hosts, credentials and unconfined steps may not", async () => {
+    const confined = load("blog", "research");
+    for (const ok of ["https://example.com/a?b=1", "HTTP://Example.com./x", "www.example.com/page", "http://172.32.0.1/", "https://[2606:4700::1111]/"]) {
+      expect(await confined("read", { path: ok }), ok).toBe(false);
+    }
+    for (const bad of [
+      "http://localhost:8123/", "http://127.0.0.1/", "http://2130706433/", "http://192.168.1.113:8096/", "http://10.0.0.5/",
+      "http://172.20.0.1/", "http://169.254.169.254/latest", "http://100.76.75.59:3000/", "http://0.0.0.0/", "http://[::1]/",
+      "http://[fd7a:115c:a1e0::f42c:4b3c]/", "http://[::ffff:127.0.0.1]/", "http://pi/", "http://pi.local/", "http://nas.lan/",
+      "https://host.tailnet.ts.net/", "https://user:pw@example.com/", "www.localhost/",
+    ]) {
+      expect(await confined("read", { path: bad }), bad).toBe(true);
+    }
+    // reached through xd:// dispatch or a search tool, the same rules apply
+    expect(await confined("write", { path: "xd://read", content: JSON.stringify({ path: "http://localhost/" }) })).toBe(true);
+    expect(await confined("grep", { pattern: "x", path: "https://example.com/" })).toBe(true);
+    // an unconfined step has file access to private data, so a fetch could carry it out in the URL
+    const open = load("brief", "write");
+    expect(await open("read", { path: "https://example.com/" })).toBe(true);
+    expect(await open("read", { path: "www.example.com/?q=leak" })).toBe(true);
+  });
+
   it("re-checks xd:// dispatch against the target tool", async () => {
     const blocked = load("brief", "write");
     expect(await blocked("write", { path: "xd://bash", content: JSON.stringify({ command: "ls" }) })).toBe(true);
