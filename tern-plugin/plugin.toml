@@ -1,0 +1,6 @@
+schema = 1
+id = "pi-cron"
+name = "pi-cron"
+version = "0.1.0"
+description = "pi-cron scheduled jobs: list, view logs, run now."
+window = "window.luau"
