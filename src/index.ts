@@ -194,11 +194,16 @@ export default function (pi: ExtensionAPI, options: { embeddedScheduler?: boolea
   });
 
   // ── tools ──
-  pi.registerTool({
+  // Steward runs a compiled release, so there these edits to jobs.yaml could never take effect.
+  const registerStandaloneTool: ExtensionAPI["registerTool"] = (tool) => {
+    if (!store.managed()) pi.registerTool(tool);
+  };
+
+  registerStandaloneTool({
     name: "schedule_job",
     label: "Schedule Job",
     description:
-      "Schedule a recurring job (single step). Refuses on a Steward-managed host: there, jobs are added by a release (~/Projects/steward-jobs/README.md).",
+      "Schedule a recurring job (single step).",
     parameters: Type.Object({
       name: Type.String({ description: "Human name; id derived from it" }),
       schedule: Type.String({ description: "Cron: '45 6 * * *'" }),
@@ -209,7 +214,6 @@ export default function (pi: ExtensionAPI, options: { embeddedScheduler?: boolea
       timezone: Type.Optional(Type.String()),
     }),
     async execute(_id, params, _signal, _onUpdate, ctx) {
-      requireRelease("schedule_job");
       const id = `${params.name.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 24)}-${Date.now().toString(36).slice(-4)}`;
       if (!params.command && !params.prompt) throw new CronError("E_CONFIG", "schedule_job needs command or prompt");
       const lines: string[] = [];
@@ -332,13 +336,12 @@ const SYSTEM_TZ = Intl.DateTimeFormat().resolvedOptions().timeZone;
     },
   });
 
-  pi.registerTool({
+  registerStandaloneTool({
     name: "remove_job",
     label: "Remove Job",
-    description: "Remove a job by id (deletes its YAML block; history retained in SQLite). Refuses on a Steward-managed host: retire jobs through a release.",
+    description: "Remove a job by id (deletes its YAML block; history retained in SQLite).",
     parameters: Type.Object({ id: Type.String() }),
     async execute(_id, params, _signal, _onUpdate, ctx) {
-      requireRelease("remove_job");
       const file = readLines(dir);
       const block = findBlock(file, params.id);
       if (!block) throw new CronError("E_CONFIG", `job not found: ${params.id}`);

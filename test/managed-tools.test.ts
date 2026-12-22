@@ -49,11 +49,12 @@ function manage() {
   db.close();
 }
 
-it('refuses edits that Steward would ignore, and leaves jobs.yaml untouched', async () => {
-  const t = tools();
+it('offers no edits that Steward would ignore, and leaves jobs.yaml untouched', async () => {
+  tools(); // creates the database
   manage();
-  await expect(call(t.schedule_job, { name: 'new', schedule: '0 3 * * *', command: 'true' })).rejects.toThrow(/Steward/);
-  await expect(call(t.remove_job, { id: 'known' })).rejects.toThrow(/Steward/);
+  const t = tools();
+  expect(t).not.toHaveProperty('schedule_job');
+  expect(t).not.toHaveProperty('remove_job');
   await expect(call(t.update_job, { id: 'known', schedule: '5 5 * * *' })).rejects.toThrow(/Steward/);
   expect(fs.readFileSync(jobsFile(), 'utf8')).toBe(yaml);
   await call(t.update_job, { id: 'known', enabled: false });
@@ -67,4 +68,6 @@ it('keeps scheduling available on a host without Steward', async () => {
   const t = tools();
   await call(t.schedule_job, { name: 'new', schedule: '0 3 * * *', command: 'true' });
   expect(fs.readFileSync(jobsFile(), 'utf8')).toContain('0 3 * * *');
+  await call(t.remove_job, { id: 'known' });
+  expect(fs.readFileSync(jobsFile(), 'utf8')).not.toContain('id: known');
 });

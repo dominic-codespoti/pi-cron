@@ -4,8 +4,8 @@ Scheduled shell + LLM jobs for the [Pi coding agent](https://github.com/thed24/p
 
 > **On a Steward-managed host this package is a client, not a scheduler.** When `state.db` has a
 > `steward_control` table, Steward owns the clock and runs a compiled release: `run_job` submits to it,
-> `schedule_job`, `remove_job` and schedule changes refuse, and `list_jobs` marks jobs that are not
-> released. `extensions/cron-guard.ts` is still the live tool policy for every LLM step. The rest of this
+> `schedule_job` and `remove_job` are not offered, schedule changes refuse, and `list_jobs` marks jobs
+> that are not released. `extensions/cron-guard.ts` is still the live tool policy for every LLM step. The rest of this
 > file describes standalone use.
 Declarative YAML, prompt files, SQLite state. **Zero runtime dependencies**
 (`node:sqlite` and `Intl` are built in; `js-yaml` is the single install).
