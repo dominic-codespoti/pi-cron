@@ -15,6 +15,7 @@ import { Type } from "typebox";
 import { loadConfig, expandPath } from "./config.js";
 import { parseCron, nextCronDate, formatNextRun } from "./cron.js";
 import { Store } from "./store.js";
+import { submit } from "./steward.js";
 import { Scheduler, DEFAULT_ONCE_GRACE_MS } from "./scheduler.js";
 import { runJob } from "./runner.js";
 import { defaultPromptsDir } from "./llm.js";
@@ -76,7 +77,7 @@ function yamlStr(s: string): string {
   return JSON.stringify(s);
 }
 
-export default function (pi: ExtensionAPI) {
+export default function (pi: ExtensionAPI, options: { embeddedScheduler?: boolean } = {}) {
   const dir = dataDir();
   ensureDirs(dir);
   const store = new Store(path.join(dir, "state", "state.db"));
@@ -99,6 +100,10 @@ export default function (pi: ExtensionAPI) {
   }
 
   async function fire(job: Job, trigger: Trigger): Promise<{ ok: boolean; note: string }> {
+    if (store.managed()) {
+      if (trigger !== "manual") throw new Error("Steward owns the timer");
+      return submit(dir, job.id);
+    }
     if (job.overlap !== "parallel" && running.has(job.id)) return { ok: false, note: "skipped: overlap" };
     running.add(job.id);
     try {
@@ -151,9 +156,10 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("session_start", async (_event, ctx) => {
     ensureDirs(dir);
-    // omp loads extensions into every subagent session too; only top-level sessions contend for the lock.
+    // Hosts with a standalone daemon can expose the same tools without tying
+    // scheduled work to the lifetime and memory limit of an interactive session.
     if ((ctx as { agent?: { kind?: string } }).agent?.kind === "sub") return;
-    scheduler.start();
+    if (options.embeddedScheduler !== false && !store.managed()) scheduler.start();
     if (ctx.hasUI) {
       try {
         const jobs = await loadJobs();

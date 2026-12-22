@@ -42,6 +42,8 @@ interface StepPolicy {
    * private data they could leak through an outbound tool.
    */
   confine?: boolean;
+  /** Restrict the implicit confined scratch root to one named child directory. */
+  scratchSubdir?: string;
   /** with `confine`: extra read-only roots (files or directories) */
   readRoots?: string[];
   /** with `confine`: tools allowed besides the file/web defaults (CONFINED_TOOLS); all others are denied */
@@ -231,11 +233,49 @@ function loadPolicy(dataDir: string): PolicyFile {
   }
 }
 
+// The worker pre-creates one private counter file per activity. No prompt, tool
+// arguments, responses, paths or credential IDs enter the usage record. Works
+// for --no-session too. Telemetry failures must never change the tool policy.
+function meter(pi: ExtensionAPI, dataDir: string) {
+  const target = process.env.STEWARD_METER;
+  if (!target || !/^\.counter-[a-z0-9_]+\.jsonl$/.test(path.basename(target))) return;
+  const folder = path.dirname(target);
+  if (path.dirname(folder) !== path.resolve(dataDir, "runs") || path.resolve(target) !== target) return;
+  const emit = (row: object) => {
+    try {
+      if (fs.realpathSync(folder) !== folder) return;
+      const c = fs.constants;
+      const fd = fs.openSync(target, c.O_APPEND | c.O_WRONLY | c.O_NOFOLLOW | c.O_NONBLOCK);
+      try {
+        const st = fs.fstatSync(fd);
+        if (st.isFile() && st.nlink === 1 && !(st.mode & 0o077) && st.uid === process.getuid?.() && st.size < 1048576) {
+          fs.writeSync(fd, JSON.stringify(row) + "\n");
+        }
+      } finally { fs.closeSync(fd); }
+    } catch { /* best effort */ }
+  };
+  const numeric = (x: unknown) => typeof x === "number" && Number.isFinite(x) && x >= 0 ? x : null;
+  pi.on("agent_start", () => { emit({event:"start"}); });
+  pi.on("message_end", event => {
+    const message = event.message;
+    if (message.role !== "assistant") return;
+    const u = message.usage;
+    emit({
+      event:"message", model:typeof message.model === "string" && /^[a-zA-Z0-9._:/-]{1,100}$/.test(message.model) ? message.model : null,
+      input:numeric(u?.input), output:numeric(u?.output), cacheRead:numeric(u?.cacheRead), cacheWrite:numeric(u?.cacheWrite),
+      reasoningTokens:numeric((u as {reasoningTokens?: number} | undefined)?.reasoningTokens), cost:numeric(u?.cost?.total),
+      tools:Array.isArray(message.content) ? message.content.filter(c => c?.type === "toolCall").length : null,
+    });
+  });
+  pi.on("agent_end", () => { emit({event:"end"}); });
+}
+
 export default function (pi: ExtensionAPI) {
   const job = process.env.PI_CRON_JOB ?? "unknown";
   const step = process.env.PI_CRON_STEP ?? "unknown";
   const scratch = process.env.PI_CRON_SCRATCH;
   const dataDir = expand(process.env.PI_CRON_DIR ?? "~/.local/share/pi-cron", HOME);
+  try { meter(pi, dataDir); } catch { /* guard must still install */ }
   const LOG = path.join(dataDir, "state", "cron-guard.log");
   const file = loadPolicy(dataDir);
   const policy = file.steps?.[`${job}/${step}`] ?? file.steps?.[job] ?? {};
@@ -251,10 +291,18 @@ export default function (pi: ExtensionAPI) {
   ];
   const isSecret = (p: string) => SECRET_NAME.test(p) || SECRET_PATHS.some((s) => within(p, s) || within(s, p));
   const confined = policy.confine === true;
+  let scratchRoots = scratch ? [real(scratch)] : [];
+  if (confined && policy.scratchSubdir !== undefined) {
+    const name = policy.scratchSubdir;
+    // Never grant the parent or a symlink target when a narrower root was requested.
+    const child = scratch && typeof name === "string" && /^[\w-]+$/.test(name)
+      ? path.join(real(scratch), name) : undefined;
+    scratchRoots = child && real(child) === child ? [child] : [];
+  }
   const writeRoots = (
     confined
-      ? [...(scratch ? [scratch] : []), ...abs(policy.writeRoots)]
-      : ["/tmp/pi-cron", ...(scratch ? [scratch] : []), ...abs(file.defaults?.writeRoots), ...abs(policy.writeRoots)]
+      ? [...scratchRoots, ...abs(policy.writeRoots)]
+      : ["/tmp/pi-cron", ...scratchRoots, ...abs(file.defaults?.writeRoots), ...abs(policy.writeRoots)]
   ).map(real);
   const readRoots = [...writeRoots, ...abs(policy.readRoots).map(real)];
   const toolAllow = process.env.PI_CRON_TOOLS ? new Set(process.env.PI_CRON_TOOLS.split(",").map((t) => t.trim()).filter(Boolean)) : undefined;

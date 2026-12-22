@@ -125,21 +125,16 @@ export class Scheduler {
       const key = minuteKey(now, tz);
       if (st.lastFireMinute === key) continue; // already fired this minute
       if (job.overlap !== "parallel" && running.has(job.id)) continue; // skip overlapping
-      // cross-process single-flight first; minute claimed AFTER fire so a crash
-      // during fire leaves the slot unclaimed and allows refire on restart.
-      // In-process double-fire within the same minute is still prevented by
-      // `running`, and cross-process by the scheduler lock held across fire.
-      if (!store.acquireLock("scheduler", this.owner)) continue;
+      // Persist the slot before side effects. A crash must not permit a
+      // second invocation of the same minute; the observer reports misses.
       try {
+        if (!store.acquireLock("scheduler", this.owner)) continue;
         store.heartbeat("scheduler", this.owner);
-        await fire(job);
-      } finally {
-        try {
-          store.patch(job.id, { lastFireMinute: key });
-        } catch {
-          // patch failure must not break scheduling; next tick will retry
-        }
+        if (!store.claimSlot(job.id, key)) continue;
+      } catch {
+        continue; // fail closed when ownership/eligibility cannot be proven
       }
+      await fire(job);
     }
   }
 }

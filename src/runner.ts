@@ -195,7 +195,18 @@ export async function runJob(job: Job, ctx: RunCtx): Promise<RunSummary> {
   const promptsDir = job.promptsDir ? resolveConfigPath(job.promptsDir, ctx.dataDir) : defaultPromptsDir(ctx.dataDir, job.id);
   const week = vars.WEEK;
   const runStamp = `${vars.DATE}T${vars.TIME.replace(":", "-")}`;
-  const runId = ctx.store.recordRun(job.id, week, ctx.trigger, runDir);
+  const runId = ctx.store.recordRun(job.id, week, ctx.trigger, runDir, (job.overlap ?? ctx.defaults.overlap) !== "parallel");
+  try {
+    return await runSteps(job, ctx, runId, runDir, scratch, cwd, promptsDir, vars, tz, runStamp);
+  } catch (err) {
+    ctx.store.interrupt(runId, "runner-exception");
+    throw err;
+  }
+}
+
+async function runSteps(job: Job, ctx: RunCtx, runId: number, runDir: string, scratch: string,
+  cwd: string, promptsDir: string, vars: Record<string, string>, tz: string, runStamp: string): Promise<RunSummary> {
+  const week = vars.WEEK;
 
   const transcript: string[] = [];
   const log = (line: string) => transcript.push(`[${new Date().toISOString()}] ${line}`);
@@ -217,14 +228,23 @@ export async function runJob(job: Job, ctx: RunCtx): Promise<RunSummary> {
     // condition gate (after scheduling — cheap gates first by convention).
     // conditions render the same {{vars}} (e.g. {{SCRATCH}}) as prompts.
     if (step.condition && !aborted) {
+      ctx.store.progress(runId, `condition:${stepIdx}`, 5000);
       let cond: string;
       try {
         cond = renderVars(step.condition, stepVars);
       } catch (e: any) {
         throw new CronError("E_CONFIG", `step "${step.name}": bad condition template: ${e?.message ?? String(e)}`);
       }
+      const gateStart = Date.now();
       const c = await execBash(["bash", "-lc", cond], { cwd, timeoutMs: 5_000 });
-      if (c.code !== 0) {
+      if (c.killed || (c.code !== 0 && c.code !== 1)) {
+        const reason = c.killed ? "gate timeout" : `gate error ${c.code}`;
+        log(`step ${step.name} FAILED: ${reason}`);
+        steps.push({ name: step.name, exitCode: 2, stdout: reason, durationMs: Date.now() - gateStart });
+        aborted = step.onFail !== "continue";
+        continue;
+      }
+      if (c.code === 1) {
         log(`step ${step.name}: condition false (exit ${c.code}), skipped`);
         steps.push({ name: step.name, skipped: `condition exit ${c.code}`, stdout: "", durationMs: 0 });
         continue;
@@ -248,6 +268,7 @@ export async function runJob(job: Job, ctx: RunCtx): Promise<RunSummary> {
         } catch (e: any) {
           throw new CronError("E_CONFIG", `step "${step.name}": bad command template: ${e?.message ?? String(e)}`);
         }
+        ctx.store.progress(runId, `exec:${stepIdx}`, timeoutMs);
         const r = await execBash(["bash", "-lc", cmd], { cwd, timeoutMs });
         const dur = Date.now() - start;
         fs.writeFileSync(path.join(runDir, `${tag}.stdout.log`), r.stdout);
@@ -301,7 +322,11 @@ export async function runJob(job: Job, ctx: RunCtx): Promise<RunSummary> {
         // Serialize LLM steps across concurrent jobs (T5). Exec steps bypass.
         // PI_CRON_* lets per-job extensions (cron-guard) pick the step's policy.
         const env = { ...built.env, PI_CRON_JOB: job.id, PI_CRON_STEP: step.name, PI_CRON_SCRATCH: scratch, PI_CRON_DIR: ctx.dataDir };
-        const r = await withLlmSlot(() => execBash([built.cmd, ...built.args], { cwd: built.cwd, timeoutMs, env }));
+        ctx.store.progress(runId, `queue:${stepIdx}`, 1800000);
+        const r = await withLlmSlot(() => {
+          ctx.store.progress(runId, `llm:${stepIdx}`, timeoutMs);
+          return execBash([built.cmd, ...built.args], { cwd: built.cwd, timeoutMs, env });
+        });
         const dur = Date.now() - start;
         fs.writeFileSync(path.join(runDir, `${tag}.stdout.log`), r.stdout);
         if (r.stderr) fs.writeFileSync(path.join(runDir, `${tag}.stderr.log`), r.stderr);
@@ -324,6 +349,9 @@ export async function runJob(job: Job, ctx: RunCtx): Promise<RunSummary> {
     }
   }
 
+  ctx.store.progress(runId, "finalising", 60000);
+  const outcomes = steps.map(({ name, exitCode, skipped, durationMs }) => ({ name, exitCode, skipped, durationMs }));
+  fs.writeFileSync(path.join(runDir, "steps.json"), JSON.stringify(outcomes), { mode: 0o600 });
   const success = steps.every((s) => s.skipped !== undefined || s.exitCode === 0);
   // report from transcript tail (last step outputs, capped)
   const tail = steps

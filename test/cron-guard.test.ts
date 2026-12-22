@@ -33,6 +33,7 @@ beforeAll(() => {
         "triage/run": { bash: { allow: ["ls", "mv", "mkdir"] } },
         "fixer/run": { bash: "open", writeRoots: ["/tmp/fixer"] },
         "blog/research": { bash: "deny", confine: true, readRoots: [path.join(dataDir, "state", "topics.json")] },
+        "brief/lookup": { confine: true, scratchSubdir: "public-lookup" },
       },
     }),
   );
@@ -113,6 +114,26 @@ describe("cron-guard", () => {
     } finally {
       delete process.env.PI_CRON_SCRATCH;
       fs.rmSync(scratch, { recursive: true, force: true });
+    }
+  });
+
+  it("lets a lookup exchange public files but not inspect or modify the private run", async () => {
+    const scratch = fs.mkdtempSync(path.join(dataDir, "run-"));
+    const pub = path.join(scratch, "public-lookup");
+    process.env.PI_CRON_SCRATCH = scratch;
+    try {
+      fs.mkdirSync(pub);
+      const blocked = load("brief", "lookup");
+      expect(await blocked("read", { path: path.join(pub, "questions.json") })).toBe(false);
+      expect(await blocked("write", { path: path.join(pub, "answers.json") })).toBe(false);
+      expect(await blocked("read", { path: scratch })).toBe(true);
+      expect(await blocked("read", { path: path.join(scratch, "morning.json") })).toBe(true);
+      expect(await blocked("write", { path: path.join(scratch, "decisions.json") })).toBe(true);
+      fs.rmdirSync(pub);
+      fs.symlinkSync(scratch, pub);
+      expect(await load("brief", "lookup")("read", { path: path.join(pub, "morning.json") })).toBe(true);
+    } finally {
+      delete process.env.PI_CRON_SCRATCH;
     }
   });
 

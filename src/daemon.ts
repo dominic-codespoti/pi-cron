@@ -1,21 +1,12 @@
-/**
- * pi-cron daemon — always-on scheduler backend, no Pi session required.
- *
- * Same YAML (config/jobs.yaml), prompts/, runs/, SQLite state as the Pi
- * extension. The extension and daemon single-flight via the SQLite
- * `scheduler` lock (90s TTL), so both can tick; only one fires.
- *
- * Run:  node dist/src/daemon.js   (Node >= 22.5 for node:sqlite)
- * Systemd unit: ~/.config/systemd/user/pi-cron.service
- */
+/** Compatibility CLI for phone/OMP callers and the isolated recovery instance.
+ * Live jobs may only be submitted to Steward. This entrypoint has no clock. */
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { execFileSync, spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
 import { loadConfig, loadOnceJobs, mergeJobLists, expandPath } from "./config.js";
 import { Store } from "./store.js";
-import { Scheduler } from "./scheduler.js";
+import { submit } from "./steward.js";
 import { runJob } from "./runner.js";
 import type { Job, Trigger } from "./types.js";
 
@@ -84,7 +75,6 @@ function fileRemediationTicket(jobId: string, trigger: Trigger, fails: number, p
 async function main() {
   const dir = dataDir();
   ensureDirs(dir);
-  const owner = `daemon-${process.pid}-${randomUUID().slice(0, 6)}`;
   const store = new Store(path.join(dir, "state", "state.db"));
   const running = new Set<string>();
   let piBinCache: string | undefined;
@@ -109,10 +99,10 @@ async function main() {
     return mergeJobLists(main, loadOnceJobs(onceJobsFile(dir)));
   }
 
-  async function fire(job: Job, trigger: Trigger): Promise<void> {
+  async function fire(job: Job, trigger: Trigger): Promise<boolean> {
     if (job.overlap !== "parallel" && running.has(job.id)) {
       logLine(`skip overlap ${job.id}`);
-      return;
+      return false;
     }
     running.add(job.id);
     const started = Date.now();
@@ -148,15 +138,15 @@ async function main() {
           fileRemediationTicket(job.id, trigger, fails, paused, summary.runDir, summary.reportNote, "failed", defaults.onFailure);
         }
       }
+      return summary.success;
     } catch (e: unknown) {
       logLine(`fire ${job.id} ERROR: ${e instanceof Error ? e.message : String(e)}`);
+      return false;
     } finally {
       running.delete(job.id);
     }
   }
 
-  // one-shot mode: node dist/src/daemon.js --run <job-id>
-  // Same fire() path as the scheduler (trigger=manual). For out-of-band checks.
   const runIdx = process.argv.indexOf("--run");
   if (runIdx !== -1) {
     const id = process.argv[runIdx + 1];
@@ -177,15 +167,16 @@ async function main() {
       process.exit(2);
     }
     logLine(`manual run start ${id}`);
-    await fire(job, "manual");
-    const st = store.state(job.id, job.enabled);
-    logLine(`manual run end ${id} status=${st.lastStatus}`);
+    if (!store.managed() && path.resolve(dir) === path.join(os.homedir(), ".local", "share", "pi-cron")) {
+      throw new Error("Missing Steward ledger; no local fallback");
+    }
+    const success = store.managed() ? (await submit(dir,id)).ok : await fire(job, "manual");
+    logLine(`manual run end ${id} success=${success}`);
     try {
       store.close();
     } catch {}
-    process.exit(st.lastStatus === "success" ? 0 : 1);
+    process.exit(success ? 0 : 1);
   }
-
   // visibility for ephemeral one-shots: harness list_jobs only reads
   // jobs.yaml, so this is how you see what's pending in jobs.once.yaml.
   if (process.argv.includes("--list-once")) {
@@ -212,59 +203,8 @@ async function main() {
     process.exit(0);
   }
 
-  const scheduler = new Scheduler({
-    store,
-    loadJobs: async () => {
-      try {
-        return await loadJobs();
-      } catch (e: unknown) {
-        const msg = e instanceof Error ? e.message : String(e);
-        if (msg !== loadJobsErr) {
-          loadJobsErr = msg;
-          logLine(`config ERROR (scheduler idle until fixed): ${msg.split("\n")[0]}`);
-        }
-        return [];
-      }
-    },
-    fire: async (job) => {
-      await fire(job, "cron");
-    },
-    running,
-    ownerId: owner,
-  });
-  let loadJobsErr = "";
-
-  const shutdown = () => {
-    logLine(`shutdown owner=${owner}`);
-    scheduler.stop();
-    try {
-      store.close();
-    } catch {}
-    process.exit(0);
-  };
-  process.on("SIGTERM", shutdown);
-  process.on("SIGINT", shutdown);
-
-  // startup report
-  try {
-    const { jobs, defaults } = loadConfig(jobsFile(dir));
-    const states = jobs.map((j) => {
-      const st = store.state(j.id, j.enabled);
-      return `${st.enabled ? "●" : "⛔"} ${j.id} @ ${j.once === true ? `once ${j.runAt ?? "?"}` : j.schedule} fails:${st.fails}/3 last:${st.lastRunAt ?? "never"}`;
-    });
-    logLine(`pi-cron daemon start owner=${owner} dir=${dir} tz=${defaults.timezone ?? "system"} jobs=${jobs.length}`);
-    for (const s of states) logLine(`  ${s}`);
-  } catch (e: unknown) {
-    logLine(`config ERROR at startup: ${e instanceof Error ? e.message : String(e)}`);
-  }
-
-  scheduler.start(15_000);
-  // Scheduler's interval is unref'd (correct inside the Pi host, which stays
-  // alive on its own). Standalone, we need a ref'd handle or node exits.
-  setInterval(() => {
-    logLine("heartbeat");
-  }, 60_000);
-  logLine("scheduler ticking every 15s");
+  store.close();
+  throw new Error("Client only: use --run JOB or --list-once");
 }
 
 void main();

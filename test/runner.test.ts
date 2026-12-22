@@ -34,7 +34,7 @@ describe("runner", () => {
     expect(fs.existsSync(path.join(s.runDir, "RUN.yaml"))).toBe(true);
   });
   it("skips on false condition", async () => {
-    const s = await runJob(job({ steps: [{ name: "gated", condition: "exit 3", run: { type: "exec", command: "echo no" } }] }), ctx());
+    const s = await runJob(job({ steps: [{ name: "gated", condition: "exit 1", run: { type: "exec", command: "echo no" } }] }), ctx());
     expect(s.success).toBe(true);
     expect(s.steps[0].skipped).toMatch(/condition/);
   });

@@ -3,7 +3,6 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { JobState, Trigger } from "./types.js";
-
 export class Store {
   private db: DatabaseSync;
 
@@ -11,6 +10,7 @@ export class Store {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     this.db = new DatabaseSync(file);
     this.db.exec(`
+      PRAGMA busy_timeout=3000;
       CREATE TABLE IF NOT EXISTS jobs(
         id TEXT PRIMARY KEY,
         enabled INTEGER NOT NULL DEFAULT 1,
@@ -24,6 +24,13 @@ export class Store {
         dir TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_runs_job ON runs(job_id, id DESC);
+      CREATE TABLE IF NOT EXISTS run_progress(
+        run_id INTEGER PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+        pid INTEGER NOT NULL, phase TEXT NOT NULL, deadline INTEGER NOT NULL,
+        reason TEXT
+      );
+      CREATE TRIGGER IF NOT EXISTS runs_clean_progress AFTER DELETE ON runs
+        BEGIN DELETE FROM run_progress WHERE run_id=OLD.id; END;
       CREATE TABLE IF NOT EXISTS locks(
         name TEXT PRIMARY KEY, owner TEXT NOT NULL, heartbeat_at TEXT NOT NULL
       );
@@ -32,6 +39,10 @@ export class Store {
 
   close() {
     this.db.close();
+  }
+
+  managed(): boolean {
+    return !!this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='steward_control'").get();
   }
 
   /** ensure row exists; returns current state merged with config default */
@@ -78,17 +89,64 @@ export class Store {
     this.db.prepare(`UPDATE jobs SET ${sets.join(",")} WHERE id=?`).run(...vals);
   }
 
-  recordRun(jobId: string, week: string, trigger: Trigger, dir: string): number {
-    // prior 'running' rows for this job are orphans (killed host/timeout) — label them
-    this.db.prepare("UPDATE runs SET status='orphaned' WHERE job_id=? AND status='running'").run(jobId);
-    const r = this.db
-      .prepare("INSERT INTO runs(job_id, week, trigger, status, started_at, dir) VALUES(?,?,?,?,datetime('now'),?)")
-      .run(jobId, week, trigger, "running", dir);
-    return Number(r.lastInsertRowid);
+  recordRun(jobId: string, week: string, trigger: Trigger, dir: string, exclusive = false): number {
+    if (this.managed()) throw new Error("Steward owns run admission");
+    // A new manual/parallel run is NOT evidence that its predecessor died.
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      // Atomic across the daemon, CLI and interactive extension. Never infer
+      // that a started mutation is safe to replay just because it is old.
+      if (exclusive && this.db.prepare("SELECT 1 FROM runs WHERE job_id=? AND status='running' LIMIT 1").get(jobId)) {
+        throw new Error(`Job already running: ${jobId}`);
+      }
+      const r = this.db
+        .prepare("INSERT INTO runs(job_id, week, trigger, status, started_at, dir) VALUES(?,?,?,?,datetime('now'),?)")
+        .run(jobId, week, trigger, "running", dir);
+      const id = Number(r.lastInsertRowid);
+      this.db.prepare("INSERT INTO run_progress(run_id,pid,phase,deadline) VALUES(?,?,'starting',unixepoch()+60)")
+        .run(id, process.pid);
+      this.db.exec("COMMIT");
+      return id;
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  progress(id: number, phase: string, budgetMs: number) {
+    this.db.prepare("UPDATE run_progress SET phase=?, deadline=unixepoch()+? WHERE run_id=?")
+      .run(phase, Math.ceil(budgetMs / 1000), id);
+  }
+
+  interrupt(id: number, reason: "owner-exited" | "runner-exception") {
+    const result = this.db.prepare("UPDATE runs SET status='orphaned', ended_at=datetime('now') WHERE id=? AND status='running'").run(id);
+    if (result.changes) this.db.prepare("UPDATE run_progress SET reason=? WHERE run_id=?").run(reason, id);
+  }
+
+  detectExitedOwners() {
+    // Only a confirmed missing local owner qualifies. A slow/queued job is not dead.
+    if (process.platform !== "linux" || !fs.existsSync("/proc/self/stat")) return;
+    const rows = this.db.prepare(`SELECT run_id,pid FROM run_progress
+      JOIN runs ON id=run_id WHERE status='running' AND pid<>?`).all(process.pid);
+    for (const {run_id, pid} of rows) {
+      try {
+        fs.statSync(`/proc/${Number(pid)}/stat`);
+      } catch (err) {
+        if (err instanceof Error && "code" in err && err.code === "ENOENT") {
+          this.interrupt(Number(run_id), "owner-exited");
+        }
+      }
+    }
+  }
+
+  claimSlot(jobId: string, key: string) {
+    return !!this.db.prepare(`UPDATE jobs SET last_fire_minute=?, updated_at=datetime('now')
+      WHERE id=? AND enabled=1 AND last_fire_minute IS NOT ?`).run(key, jobId, key).changes;
   }
 
   finishRun(runId: number, status: "success" | "failed" | "auth-error" | "dependency-fail") {
-    this.db.prepare("UPDATE runs SET status=?, ended_at=datetime('now') WHERE id=?").run(status, runId);
+    const result = this.db.prepare("UPDATE runs SET status=?, ended_at=datetime('now') WHERE id=? AND status='running'").run(status, runId);
+    if (!result.changes) throw new Error("run could not be finalised");
   }
 
   history(jobId: string, limit = 10): Array<Record<string, unknown>> {

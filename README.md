@@ -91,8 +91,9 @@ prompt-injection target. Two opt-in layers help:
   run scratch (+ its own `writeRoots`), reads only there + `readRoots`, and may call only
   file and web tools (+ `allowTools`; MCP, codemode, `tool_search`, delegation are denied); set
   `contextFiles: false` on the step so no AGENTS.md lands in its prompt. Leave
-  memory/profile extensions out of its `extensions:`. Then an injected page has no
-  private data to send anywhere.
+  memory/profile extensions out of its `extensions:`. When the same run also contains
+  private inputs, set `"scratchSubdir": "public-lookup"` on the confined policy:
+  only that child directory is shared with the step, not its siblings or parent.
 - **URL reads (omp's `read` fetches pages)** — allowed only in confined steps, and never for
   loopback, LAN, link-local, tailnet (CGNAT), `.local`/`.lan`/`.ts.net` or single-label hosts, or
   URLs with credentials. The check is on the literal host: a public name that resolves or redirects
