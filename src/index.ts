@@ -95,6 +95,14 @@ export default function (pi: ExtensionAPI, options: { embeddedScheduler?: boolea
     return piBinCache;
   }
 
+  /** Steward runs a compiled catalogue. Editing jobs.yaml alone never schedules, moves or removes a job. */
+  function requireRelease(action: string): void {
+    if (store.managed())
+      throw new CronError("E_CONFIG", `${action} is not available: Steward runs a compiled release, so editing jobs.yaml would not take effect (or would stop the job)`, {
+        next: "follow 'Add, change or remove a job' in ~/Projects/steward-jobs/README.md; pausing works with update_job enabled=false",
+      });
+  }
+
   async function loadJobs(): Promise<Job[]> {
     return loadConfig(jobsFile(dir)).jobs;
   }
@@ -190,7 +198,7 @@ export default function (pi: ExtensionAPI, options: { embeddedScheduler?: boolea
     name: "schedule_job",
     label: "Schedule Job",
     description:
-      "Schedule a recurring job (single step). For multi-step jobs with prompt files, hand-write config/jobs.yaml instead (see jobs.yaml.example). Reports per job config; run job_history to inspect.",
+      "Schedule a recurring job (single step). Refuses on a Steward-managed host: there, jobs are added by a release (~/Projects/steward-jobs/README.md).",
     parameters: Type.Object({
       name: Type.String({ description: "Human name; id derived from it" }),
       schedule: Type.String({ description: "Cron: '45 6 * * *'" }),
@@ -201,6 +209,7 @@ export default function (pi: ExtensionAPI, options: { embeddedScheduler?: boolea
       timezone: Type.Optional(Type.String()),
     }),
     async execute(_id, params, _signal, _onUpdate, ctx) {
+      requireRelease("schedule_job");
       const id = `${params.name.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 24)}-${Date.now().toString(36).slice(-4)}`;
       if (!params.command && !params.prompt) throw new CronError("E_CONFIG", "schedule_job needs command or prompt");
       const lines: string[] = [];
@@ -264,7 +273,7 @@ const SYSTEM_TZ = Intl.DateTimeFormat().resolvedOptions().timeZone;
   pi.registerTool<any, Record<string, unknown>>({
     name: "list_jobs",
     label: "List Jobs",
-    description: "List pi-cron jobs with state (YAML vs DB enabled, fails, last run). DB is truth for enabled/fails.",
+    description: "List scheduled jobs with state (YAML vs DB enabled, fails, last run). DB is truth for enabled/fails; jobs marked 'not released' are in jobs.yaml but Steward does not run them.",
     parameters: Type.Object({}),
     async execute() {
       let jobs: Job[];
@@ -275,7 +284,9 @@ const SYSTEM_TZ = Intl.DateTimeFormat().resolvedOptions().timeZone;
       }
       if (!jobs.length) return { content: [{ type: "text", text: "No jobs. Use schedule_job or hand-write config/jobs.yaml." }], details: { jobs: [] } };
       const now = new Date();
+      const released = store.roster();
       const lines = jobs.map((j) => {
+        if (released && !released.has(j.id)) return `○ ${j.id} — not released: in jobs.yaml, but Steward does not run it`;
         const st = store.state(j.id, j.enabled);
         const icon = st.enabled ? "●" : "⛔";
         const desc = j.description || j.name || fallbackDescription(j.id);
@@ -324,9 +335,10 @@ const SYSTEM_TZ = Intl.DateTimeFormat().resolvedOptions().timeZone;
   pi.registerTool({
     name: "remove_job",
     label: "Remove Job",
-    description: "Remove a job by id (deletes its YAML block; history retained in SQLite).",
+    description: "Remove a job by id (deletes its YAML block; history retained in SQLite). Refuses on a Steward-managed host: retire jobs through a release.",
     parameters: Type.Object({ id: Type.String() }),
     async execute(_id, params, _signal, _onUpdate, ctx) {
+      requireRelease("remove_job");
       const file = readLines(dir);
       const block = findBlock(file, params.id);
       if (!block) throw new CronError("E_CONFIG", `job not found: ${params.id}`);
@@ -342,13 +354,14 @@ const SYSTEM_TZ = Intl.DateTimeFormat().resolvedOptions().timeZone;
   pi.registerTool({
     name: "update_job",
     label: "Update Job",
-    description: "Toggle enabled or replace the schedule line of a job.",
+    description: "Pause or resume a job (enabled), or replace its schedule. Schedule changes refuse on a Steward-managed host: they need a release.",
     parameters: Type.Object({
       id: Type.String(),
       enabled: Type.Optional(Type.Boolean()),
       schedule: Type.Optional(Type.String()),
     }),
     async execute(_id, params, _signal, _onUpdate, ctx) {
+      if (params.schedule !== undefined) requireRelease("changing a schedule");
       const file = readLines(dir);
       const block = findBlock(file, params.id);
       if (!block) throw new CronError("E_CONFIG", `job not found: ${params.id}`);

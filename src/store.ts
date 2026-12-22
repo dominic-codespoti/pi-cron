@@ -45,6 +45,12 @@ export class Store {
     return !!this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='steward_control'").get();
   }
 
+  /** Jobs Steward actually runs, or undefined on an unmanaged host. */
+  roster(): Set<string> | undefined {
+    if (!this.managed()) return undefined;
+    return new Set((this.db.prepare("SELECT job FROM steward_roster").all() as { job: string }[]).map((r) => r.job));
+  }
+
   /** ensure row exists; returns current state merged with config default */
   state(id: string, enabledDefault: boolean): JobState {
     const row = this.db.prepare("SELECT * FROM jobs WHERE id=?").get(id) as any;
